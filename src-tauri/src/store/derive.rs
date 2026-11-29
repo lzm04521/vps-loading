@@ -315,13 +315,12 @@ fn collapse_whitespace(text: &str) -> String {
 // ---------- 地区分组（§1.3） ----------
 
 /// 地区分组代码，按展示顺序；不含 OTHER（它排在最后）
-pub const REGION_CODES: [&str; 24] = [
+pub const REGION_CODES: [&str; 25] = [
     "HK", "US", "JP", "SG", "DE", "GB", "NL", "CA", "TW", "MY", "KR", "FI", "TR", "FR", "CH", "AU",
-    "BR", "PL", "ID", "RO", "MO", "TOY", "BLIND", "MULTI",
+    "BR", "PL", "ID", "RO", "MO", "TOY", "BLIND", "EVENT", "MULTI",
 ];
 
 /// 地区分组表（顺序即展示顺序）：代码 → 匹配关键词。MULTI、OTHER 不靠关键词，见 `region_code`。
-/// EVENT 不在展示清单 `REGION_CODES` 里，关键词照上游保留。
 const REGION_GROUPS: [(&str, &[&str]); 24] = [
     ("HK", &["香港", "hk", "hong kong"]),
     (
@@ -888,6 +887,7 @@ mod tests {
             ("us", "US"),                  // 两个字母的关键词要求完全相等
             ("Russia", "OTHER"),           // 不因为含 us 归到美国
             ("", "OTHER"), ("火星", "OTHER"),
+            ("活动专区", "EVENT"),
         ];
         for (text, code) in cases {
             assert_eq!(region_code(text), code, "{text}");
@@ -896,9 +896,9 @@ mod tests {
 
     #[test]
     fn region_codes_are_in_display_order() {
-        assert_eq!(REGION_CODES.len(), 24);
+        assert_eq!(REGION_CODES.len(), 25);
         assert_eq!(&REGION_CODES[..3], &["HK", "US", "JP"]);
-        assert_eq!(&REGION_CODES[21..], &["TOY", "BLIND", "MULTI"]);
+        assert_eq!(&REGION_CODES[21..], &["TOY", "BLIND", "EVENT", "MULTI"]);
     }
 
     #[test]
