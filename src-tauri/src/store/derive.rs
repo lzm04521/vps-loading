@@ -906,7 +906,7 @@ mod tests {
             ("Russia", "OTHER"),           // 不因为含 us 归到美国
             ("", "OTHER"), ("火星", "OTHER"),
             ("活动专区", "EVENT"),
-            ("  美国  ", "US"),   // 见第 3 条
+            ("  us  ", "US"),   // 见第 3 条
         ];
         for (text, code) in cases {
             assert_eq!(region_code(text), code, "{text}");
