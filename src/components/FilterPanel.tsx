@@ -178,9 +178,11 @@ const rowStyle: CSSProperties = {
   gap: 8,
   marginTop: 8,
 };
+// 列宽要放得下英文的 Scenes / Region；中文标签短，和第一个标签之间会多些留白
 const rowLabelStyle: CSSProperties = {
   flexShrink: 0,
-  width: 32,
+  width: 48,
+  whiteSpace: "nowrap",
   fontSize: 12,
   color: "#666",
   lineHeight: "24px",
@@ -308,6 +310,8 @@ export function FilterPanel({
   };
 
   const onPressEnter = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    // 组字中按回车是在确认候选字，不是要搜索：等 compositionend 再搜
+    if (composing.current) return;
     clearTimeout(timer.current);
     reportSearch(e.currentTarget.value);
   };

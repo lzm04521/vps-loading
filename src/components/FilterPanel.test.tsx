@@ -218,6 +218,8 @@ describe("FilterPanel", () => {
       act(() => {
         vi.advanceTimersByTime(1000);
       });
+      // 组字中按回车是在确认候选字：也不搜
+      fireEvent.keyDown(search(), { key: "Enter", code: "Enter", keyCode: 13 });
       expect(onChange).not.toHaveBeenCalled();
       fireEvent.change(search(), { target: { value: "香" } });
       fireEvent.compositionEnd(search());
