@@ -5,6 +5,7 @@
 
 pub mod alerts;
 pub mod catalog;
+pub mod derive;
 pub mod events;
 pub mod meta;
 pub mod polls;
