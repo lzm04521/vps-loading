@@ -129,6 +129,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::summary_get,
             commands::products_list,
+            commands::filter_stats,
             commands::vendors_list,
             commands::regions_list,
             commands::watch_toggle,

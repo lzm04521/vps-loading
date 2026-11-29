@@ -8,7 +8,7 @@ use tauri::State;
 use crate::config::ConfigStore;
 use crate::logging::LogReloadHandle;
 use crate::model::{
-    AppConfig, AppSettings, Channel, CollectResult, ConfigInput, ConfigView, EventType,
+    AppConfig, AppSettings, Channel, CollectResult, ConfigInput, ConfigView, EventType, FilterStats,
     LegacyImportReport, NotifyTestResult, PollView, ProductPage, ProductQuery, RegionStat, RouteTag,
     Rule, RuleInput, Scene, StatusEvent, SummaryView, VendorStat, EventView, AlertView, HistoryView,
 };
@@ -96,6 +96,12 @@ pub fn summary_get(state: State<'_, AppState>) -> Result<SummaryView, String> {
 pub fn products_list(state: State<'_, AppState>, query: ProductQuery) -> Result<ProductPage, String> {
     validate_query(&query)?;
     state.db.query_products(&query).map_err(db_err)
+}
+
+#[tauri::command]
+pub fn filter_stats(state: State<'_, AppState>, query: ProductQuery) -> Result<FilterStats, String> {
+    validate_query(&query)?;
+    state.db.filter_stats(&query).map_err(db_err)
 }
 
 #[tauri::command]
