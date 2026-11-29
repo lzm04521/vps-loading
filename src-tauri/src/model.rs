@@ -1,6 +1,7 @@
 //! 领域模型与 IPC DTO。
 //! 跨边界（IPC / 配置文件）一律 camelCase；枚举序列化为小写字符串。
 //! 事件类型 / 告警通道的合法清单在本文件单源定义，前端 types.ts 镜像。
+//! 库存页场景、线路标签的合法清单也在此单源定义。
 
 use serde::{Deserialize, Serialize};
 
@@ -73,6 +74,106 @@ impl Channel {
 
     pub fn parse(s: &str) -> Option<Self> {
         Channel::ALL.iter().copied().find(|c| c.as_str() == s)
+    }
+}
+
+/// 库存页筛选场景；判定规则在 `store::derive::scene_matches`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scene {
+    ChinaOpt,
+    Apac,
+    EuUs,
+    IspHome,
+    HasPromo,
+    HasReview,
+}
+
+impl Scene {
+    pub const ALL: [Scene; 6] = [
+        Scene::ChinaOpt,
+        Scene::Apac,
+        Scene::EuUs,
+        Scene::IspHome,
+        Scene::HasPromo,
+        Scene::HasReview,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Scene::ChinaOpt => "china_opt",
+            Scene::Apac => "apac",
+            Scene::EuUs => "eu_us",
+            Scene::IspHome => "isp_home",
+            Scene::HasPromo => "has_promo",
+            Scene::HasReview => "has_review",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Scene::ALL.iter().copied().find(|scene| scene.as_str() == s)
+    }
+}
+
+/// 库存页线路标签；`as_str` 即展示文案，匹配规则在 `store::derive::route_matches`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RouteTag {
+    Cn2Gia,
+    CtgGia,
+    C9929,
+    Cmin2,
+    C10099,
+    C4837,
+    Cmi,
+    Cn2,
+    Cn2Gt,
+    Softbank,
+    Iij,
+    DirectOpt,
+    MobileOpt,
+    International,
+}
+
+impl RouteTag {
+    /// 数组顺序即展示顺序
+    pub const ALL: [RouteTag; 14] = [
+        RouteTag::Cn2Gia,
+        RouteTag::CtgGia,
+        RouteTag::C9929,
+        RouteTag::Cmin2,
+        RouteTag::C10099,
+        RouteTag::C4837,
+        RouteTag::Cmi,
+        RouteTag::Cn2,
+        RouteTag::Cn2Gt,
+        RouteTag::Softbank,
+        RouteTag::Iij,
+        RouteTag::DirectOpt,
+        RouteTag::MobileOpt,
+        RouteTag::International,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RouteTag::Cn2Gia => "CN2GIA",
+            RouteTag::CtgGia => "CTGGIA",
+            RouteTag::C9929 => "9929",
+            RouteTag::Cmin2 => "CMIN2",
+            RouteTag::C10099 => "10099",
+            RouteTag::C4837 => "4837",
+            RouteTag::Cmi => "CMI",
+            RouteTag::Cn2 => "CN2",
+            RouteTag::Cn2Gt => "CN2GT",
+            RouteTag::Softbank => "Softbank",
+            RouteTag::Iij => "IIJ",
+            RouteTag::DirectOpt => "直连优化",
+            RouteTag::MobileOpt => "移动优化",
+            RouteTag::International => "国际线路",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        RouteTag::ALL.iter().copied().find(|t| t.as_str() == s)
     }
 }
 

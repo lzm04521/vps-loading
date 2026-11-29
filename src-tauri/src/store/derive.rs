@@ -1,6 +1,7 @@
-//! 库存筛选面板的派生规则：从存库的列（`spec_json`、`price`、`unit`）现算筛选用的数值。
-//! 规则移植自上游 kyoa.de 页面脚本，中文转录见设计文档 §1.1、§1.2；纯函数、无 IO、查询时现算。
+//! 库存筛选面板的派生规则：从存库的列现算筛选用的数值与标记（规格数值、月均价、地区分组、线路、场景）。
+//! 规则移植自上游 kyoa.de 页面脚本，中文转录见设计文档 §1.1–§1.5；纯函数、无 IO、查询时现算。
 
+use crate::model::{RouteTag, Scene};
 use serde_json::{Map, Value};
 
 // ---------- 规格数值（§1.1） ----------
@@ -238,6 +239,583 @@ fn billing_months(unit: &str) -> Option<f64> {
     }
 }
 
+// ---------- 文本匹配小工具（§1.6） ----------
+// 规则只有三类：子串包含、独立记号（两侧不是 ASCII 字母或数字）、可选空白，一律手写扫描，不用正则库。
+// 「英文不分大小写」只折叠 ASCII 字母，汉字按字节原样比较。边界判断也只认 ASCII 字母和数字，
+// 不能用 `is_alphanumeric`：它把汉字也算字母，紧贴汉字的记号（如 `三网9929优化` 里的 9929）会判不上。
+
+/// `pattern` 在 `text[at..]` 处是否匹配，英文不分大小写；匹配返回结束位置
+fn match_ci_at(text: &str, at: usize, pattern: &str) -> Option<usize> {
+    let end = at.checked_add(pattern.len())?;
+    let bytes = text.as_bytes().get(at..end)?;
+    bytes
+        .eq_ignore_ascii_case(pattern.as_bytes())
+        .then_some(end)
+}
+
+/// 子串包含，英文不分大小写
+fn contains_ci(text: &str, pattern: &str) -> bool {
+    !pattern.is_empty()
+        && text
+            .as_bytes()
+            .windows(pattern.len())
+            .any(|window| window.eq_ignore_ascii_case(pattern.as_bytes()))
+}
+
+/// 紧挨记号的这个字符（None 表示已到文本开头 / 结尾）是否满足「独立记号」的边界：不是 ASCII 字母或数字
+fn is_token_edge(next: Option<char>) -> bool {
+    next.is_none_or(|c| !c.is_ascii_alphanumeric())
+}
+
+/// 记号在 `text[at..]` 处是否作为独立记号出现；是则返回记号结束位置。
+/// 记号内的空格对应零个或多个空白（`CN2 GIA` 也匹配 `CN2GIA`）。
+fn token_at_ci(text: &str, token: &str, at: usize) -> Option<usize> {
+    let mut parts = token.split(' ');
+    let mut end = match_ci_at(text, at, parts.next()?)?;
+    for part in parts {
+        end += text[end..]
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .map(char::len_utf8)
+            .sum::<usize>();
+        end = match_ci_at(text, end, part)?;
+    }
+    let bounded =
+        is_token_edge(text[..at].chars().next_back()) && is_token_edge(text[end..].chars().next());
+    bounded.then_some(end)
+}
+
+/// 记号在文本里各处独立出现的区间（起点, 终点），从左到右
+fn token_spans_ci<'t>(text: &'t str, token: &'t str) -> impl Iterator<Item = (usize, usize)> + 't {
+    text.char_indices()
+        .filter_map(move |(at, _)| token_at_ci(text, token, at).map(|end| (at, end)))
+}
+
+/// 记号在文本里第一个独立出现的位置
+fn find_token_ci(text: &str, token: &str) -> Option<(usize, usize)> {
+    token_spans_ci(text, token).next()
+}
+
+/// 独立记号包含：记号两侧不是 ASCII 字母或数字；英文不分大小写
+fn contains_token_ci(text: &str, token: &str) -> bool {
+    find_token_ci(text, token).is_some()
+}
+
+/// 含 `head` + 零个或多个空白 + `tail`（如 `CN2` + 可选空白 + `GIA`）；文本须已转大写
+fn contains_with_optional_space(text: &str, head: &str, tail: &str) -> bool {
+    text.match_indices(head)
+        .any(|(at, _)| text[at + head.len()..].trim_start().starts_with(tail))
+}
+
+/// 连续空白压成一个空格，去掉首尾空白
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// ---------- 地区分组（§1.3） ----------
+
+/// 地区分组代码，按展示顺序；不含 OTHER（它排在最后）
+pub const REGION_CODES: [&str; 24] = [
+    "HK", "US", "JP", "SG", "DE", "GB", "NL", "CA", "TW", "MY", "KR", "FI", "TR", "FR", "CH", "AU",
+    "BR", "PL", "ID", "RO", "MO", "TOY", "BLIND", "MULTI",
+];
+
+/// 地区分组表（顺序即展示顺序）：代码 → 匹配关键词。MULTI、OTHER 不靠关键词，见 `region_code`。
+/// EVENT 不在展示清单 `REGION_CODES` 里，关键词照上游保留。
+const REGION_GROUPS: [(&str, &[&str]); 24] = [
+    ("HK", &["香港", "hk", "hong kong"]),
+    (
+        "US",
+        &[
+            "美国",
+            "洛杉矶",
+            "纽约",
+            "圣何塞",
+            "西雅图",
+            "new jersey",
+            "manassas",
+            "los angeles",
+            "dallas",
+            "us",
+        ],
+    ),
+    ("JP", &["日本", "东京", "大阪", "tokyo", "osaka", "jp"]),
+    ("SG", &["新加坡", "singapore", "sg"]),
+    ("DE", &["德国", "法兰克福", "frankfurt", "de"]),
+    ("GB", &["英国", "伦敦", "london", "uk", "gb"]),
+    ("NL", &["荷兰", "阿姆斯特丹", "nl"]),
+    ("CA", &["加拿大", "温哥华", "多伦多", "ca"]),
+    ("TW", &["台湾", "台北", "taipei", "tw"]),
+    ("MY", &["马来西亚", "malaysia", "my"]),
+    ("KR", &["韩国", "首尔", "seoul", "kr"]),
+    ("FI", &["芬兰", "finland", "fi"]),
+    ("TR", &["土耳其", "turkey", "tr"]),
+    ("FR", &["法国", "france", "fr"]),
+    ("CH", &["瑞士", "switzerland", "ch"]),
+    ("AU", &["澳大利亚", "悉尼", "australia", "au"]),
+    ("BR", &["巴西", "brazil", "br"]),
+    ("PL", &["波兰", "poland", "pl"]),
+    ("ID", &["印度尼西亚", "印尼", "indonesia", "id"]),
+    ("RO", &["罗马尼亚", "romania", "ro"]),
+    ("MO", &["澳门", "macau", "mo"]),
+    ("TOY", &["玩具lxc"]),
+    ("BLIND", &["盲盒"]),
+    ("EVENT", &["活动专区"]),
+];
+
+/// 地区文本 → 地区分组代码：空串 → OTHER；含 `/` 或「多」→ MULTI；否则按表顺序逐组、逐关键词判断，
+/// 命中即返回该组；都没中 → OTHER。
+/// 关键词是 1~2 个英文字母时要求完全相等（`us` 不匹配 `Russia`），否则要求包含；英文不分大小写。
+/// 「含『多』→ 多节点」排在关键词匹配之前，所以「多伦多」归多节点：照搬上游的怪处，不修。
+pub fn region_code(region_cn: &str) -> &'static str {
+    if region_cn.is_empty() {
+        return "OTHER";
+    }
+    if region_cn.contains('/') || region_cn.contains('多') {
+        return "MULTI";
+    }
+    REGION_GROUPS
+        .iter()
+        .find_map(|&(code, keywords)| {
+            keywords
+                .iter()
+                .any(|&keyword| keyword_hits(region_cn, keyword))
+                .then_some(code)
+        })
+        .unwrap_or("OTHER")
+}
+
+/// 关键词是 1~2 个英文字母时要求完全相等，否则要求包含；英文不分大小写
+fn keyword_hits(text: &str, keyword: &str) -> bool {
+    let is_short_code = keyword.len() <= 2 && keyword.bytes().all(|b| b.is_ascii_alphabetic());
+    if is_short_code {
+        text.eq_ignore_ascii_case(keyword)
+    } else {
+        contains_ci(text, keyword)
+    }
+}
+
+// ---------- 线路解析（§1.4） ----------
+
+/// 家宽属性片段，按此顺序取第一个命中的；英文不分大小写
+const HOME_ATTRS: [&str; 9] = [
+    "AT&T家宽",
+    "动态家宽",
+    "双ISP",
+    "单ISP",
+    "ISP",
+    "家宽住宅",
+    "静态住宅",
+    "家宽",
+    "商宽",
+];
+
+/// 线路记号表，按此顺序；记号内的空格可有可无
+const ROUTE_TOKENS: [&str; 17] = [
+    "CTGGIA", "CTG GIA", "CN2 GIA", "CN2GIA", "CN2 GT", "CN2GT", "CN2", "163 PP", "163PP", "163",
+    "AS10099", "10099", "9929", "AS4837", "4837", "CMIN2", "CMI",
+];
+
+/// 电信还没确定时，在整行里按这个顺序找记号（记号两侧不能是 ASCII 字母或数字）
+const CT_TOKENS: [&str; 9] = [
+    "CTGGIA", "CTG GIA", "CN2 GIA", "CN2GIA", "CN2 GT", "CN2GT", "CN2", "163PP", "163",
+];
+
+/// 联通还没确定时，在整行里按这个顺序找记号
+const CU_TOKENS: [&str; 5] = ["AS10099", "10099", "9929", "AS4837", "4837"];
+
+/// 移动还没确定时，在整行里按这个顺序找记号
+const CM_TOKENS: [&str; 4] = ["CMIN2", "CMI", "AS58807", "58807"];
+
+/// 步骤 1 换成空格的分隔符
+const ROUTE_SEPARATORS: [char; 7] = ['+', '＋', ',', '，', '、', '/', '／'];
+
+/// 「标签 + 若干非分隔符字符 + 线路记号」里不能越过的分隔符（照设计文档列出；步骤 1 已把它们
+/// 全部换成空格，线路行里不会再出现）
+const LABEL_SEPARATORS: [char; 6] = ['，', ',', '、', '/', '／', '+'];
+
+/// 运营商标签
+const CARRIER_LABELS: [&str; 3] = ["电信", "联通", "移动"];
+
+/// 整行是它时，三网都是「国际线路」
+const TIER1_INTERNATIONAL: &str = "Tier 1 国际线路";
+
+/// 线路解析结果：Empty = 没有线路；Single = 单线路；Carriers = 三网（电信 ct、联通 cu、移动 cm）
+#[derive(Debug, Clone, PartialEq)]
+pub enum Route {
+    Empty,
+    Single(String),
+    Carriers { ct: String, cu: String, cm: String },
+}
+
+/// `parse_route` 的结果。home_attr：从线路文本里剥出来的家宽属性片段（去重）
+pub struct ParsedRoute {
+    pub route: Route,
+    pub home_attr: Vec<String>,
+}
+
+/// 解析存库的 `route` 文本：先剥出家宽属性片段，再解析剩下的线路行（§1.4）
+pub fn parse_route(text: &str) -> ParsedRoute {
+    let (line, home_attr) = split_home_attr(text);
+    ParsedRoute {
+        route: parse_route_line(&line),
+        home_attr,
+    }
+}
+
+/// 步骤 1：把家宽属性片段从文本里剥出来，记下片段（去重）并原位换成空格；
+/// 再把分隔符换成空格、合并空白，得到线路行
+fn split_home_attr(text: &str) -> (String, Vec<String>) {
+    let mut home_attr: Vec<&'static str> = Vec::new();
+    let mut line = String::with_capacity(text.len());
+    let mut rest = text;
+    // 换成空格不会造出新的片段（清单里的片段都不含空白），所以从左到右扫一遍即可
+    while let Some((at, pattern, end)) = leftmost_home_attr(rest) {
+        line.push_str(&rest[..at]);
+        line.push(' ');
+        if !home_attr.contains(&pattern) {
+            home_attr.push(pattern);
+        }
+        rest = &rest[end..];
+    }
+    line.push_str(rest);
+    let line: String = line
+        .chars()
+        .map(|c| {
+            if ROUTE_SEPARATORS.contains(&c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    (
+        collapse_whitespace(&line),
+        home_attr.into_iter().map(str::to_string).collect(),
+    )
+}
+
+/// 文本最左边的家宽属性片段：(位置, 清单里的片段, 结束位置)；同一位置多个片段能匹配时按清单顺序，
+/// 所以「AT&T家宽」整体是一个片段，不会被里面的「家宽」抢先
+fn leftmost_home_attr(text: &str) -> Option<(usize, &'static str, usize)> {
+    text.char_indices().find_map(|(at, _)| {
+        HOME_ATTRS
+            .iter()
+            .find_map(|&pattern| match_ci_at(text, at, pattern).map(|end| (at, pattern, end)))
+    })
+}
+
+/// 步骤 2：解析线路行，得到无线路 / 单线路 / 三网
+fn parse_route_line(line: &str) -> Route {
+    // 空行 → 无线路
+    if line.is_empty() {
+        return Route::Empty;
+    }
+    // 整行是「国际线路」或「Tier 1 国际线路」→ 三网都是国际线路
+    if line.eq_ignore_ascii_case("国际线路") || line.eq_ignore_ascii_case(TIER1_INTERNATIONAL) {
+        return all_carriers("国际线路");
+    }
+    // 以「三网」开头：后面的文本以某个线路记号开头就取该记号，否则取整段 → 三网都是这个值
+    if let Some(rest) = line.strip_prefix("三网").map(str::trim_start) {
+        let value = match first_token_from(rest, 0) {
+            Some((0, end)) => &rest[..end],
+            _ => rest,
+        };
+        return all_carriers(value);
+    }
+    // 「标签 + 若干非分隔符字符 + 线路记号」
+    let mut ct = route_after_label(line, "电信");
+    let mut cu = route_after_label(line, "联通");
+    let mut cm = route_after_label(line, "移动");
+    // 还没确定的运营商，按对应表在整行里找记号
+    if ct.is_none() {
+        ct = route_from_table(line, &CT_TOKENS);
+    }
+    if cu.is_none() {
+        cu = route_from_table(line, &CU_TOKENS);
+    }
+    if cm.is_none() {
+        cm = route_from_table(line, &CM_TOKENS);
+    }
+    // 收尾
+    match (ct, cu, cm) {
+        // 一家都没识别出 → 单线路，整行就是线路名
+        (None, None, None) => Route::Single(line.to_string()),
+        // 只识别出联通且是 4837 → 三网都是 4837
+        (None, Some(only), None) if is_as_4837(&only) => all_carriers(&only),
+        // 只识别出一家且文本里没有「电信 / 联通 / 移动」字样 → 三网都是这一家的值
+        (Some(only), None, None) | (None, Some(only), None) | (None, None, Some(only))
+            if !has_carrier_label(line) =>
+        {
+            all_carriers(&only)
+        }
+        // 没有电信但有联通和移动 → 电信取联通的值
+        (None, Some(cu), Some(cm)) => Route::Carriers {
+            ct: cu.clone(),
+            cu,
+            cm,
+        },
+        // 其余：没识别出的运营商留空
+        (ct, cu, cm) => Route::Carriers {
+            ct: ct.unwrap_or_default(),
+            cu: cu.unwrap_or_default(),
+            cm: cm.unwrap_or_default(),
+        },
+    }
+}
+
+/// 三网都是同一个值
+fn all_carriers(value: &str) -> Route {
+    Route::Carriers {
+        ct: value.into(),
+        cu: value.into(),
+        cm: value.into(),
+    }
+}
+
+/// 「标签 + 若干非分隔符字符 + 线路记号」：从标签之后逐个位置向后找，第一个能让某个记号匹配的位置
+/// 就是命中位置（相当于上游正则的懒惰匹配）；中途遇到分隔符就不算，换标签的下一处。返回记下的记号文本
+fn route_after_label(line: &str, label: &str) -> Option<String> {
+    let mut from = 0;
+    while let Some(at) = line[from..].find(label) {
+        let start = from + at + label.len();
+        // 标签之后、第一个分隔符之前的一段
+        let stop = start
+            + line[start..]
+                .chars()
+                .take_while(|c| !LABEL_SEPARATORS.contains(c))
+                .map(char::len_utf8)
+                .sum::<usize>();
+        if let Some((token_at, end)) = first_token_from(&line[..stop], start) {
+            return Some(line[token_at..end].to_string());
+        }
+        from = start;
+    }
+    None
+}
+
+/// 还没确定的运营商：按对应表的顺序，在整行里找第一个独立出现的记号，返回记号文本
+fn route_from_table(line: &str, tokens: &[&str]) -> Option<String> {
+    tokens
+        .iter()
+        .find_map(|&token| find_token_ci(line, token).map(|(at, end)| line[at..end].to_string()))
+}
+
+/// 从 `from` 起第一个有线路记号匹配的位置，返回记号区间；同一位置多个记号能匹配时按记号表顺序
+fn first_token_from(text: &str, from: usize) -> Option<(usize, usize)> {
+    text.char_indices()
+        .skip_while(|(at, _)| *at < from)
+        .find_map(|(at, _)| {
+            ROUTE_TOKENS
+                .iter()
+                .find_map(|&token| token_at_ci(text, token, at).map(|end| (at, end)))
+        })
+}
+
+/// 文本里是否有「电信」「联通」「移动」字样
+fn has_carrier_label(line: &str) -> bool {
+    CARRIER_LABELS.iter().any(|&label| line.contains(label))
+}
+
+/// 联通的值是否 4837：可带 AS 前缀，空白不计（`4837`、`AS4837`、`AS 4837`）
+fn is_as_4837(value: &str) -> bool {
+    let compact: String = value.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.eq_ignore_ascii_case("4837") || compact.eq_ignore_ascii_case("AS4837")
+}
+
+/// 线路是否带某个标签：把电信值、联通值、移动值、单线路值拼成一段文本并转大写后判断（§1.4 步骤 3）。
+/// 无线路的套餐任何标签都不匹配。
+pub fn route_matches(route: &Route, tag: RouteTag) -> bool {
+    let (ct, cu, cm, single) = match route {
+        // 无线路 → 任何标签都不匹配
+        Route::Empty => return false,
+        Route::Single(single) => ("", "", "", single.as_str()),
+        Route::Carriers { ct, cu, cm } => (ct.as_str(), cu.as_str(), cm.as_str(), ""),
+    };
+    let text = format!("{ct} {cu} {cm} {single}").to_uppercase();
+    match tag {
+        RouteTag::Cn2Gia => contains_with_optional_space(&text, "CN2", "GIA"),
+        RouteTag::CtgGia => contains_with_optional_space(&text, "CTG", "GIA"),
+        RouteTag::C9929 => text.contains("9929"),
+        RouteTag::Cmin2 => text.contains("CMIN2"),
+        RouteTag::C10099 => text.contains("10099"),
+        RouteTag::C4837 => text.contains("4837"),
+        // 独立记号 CMI，避免命中 CMIN2
+        RouteTag::Cmi => contains_token_ci(&text, "CMI"),
+        // 独立记号 CN2，且其后（跳过空白）不是 GIA 也不是 GT
+        RouteTag::Cn2 => token_spans_ci(&text, "CN2").any(|(_, end)| {
+            let after = text[end..].trim_start();
+            !after.starts_with("GIA") && !after.starts_with("GT")
+        }),
+        RouteTag::Cn2Gt => contains_with_optional_space(&text, "CN2", "GT"),
+        RouteTag::Softbank => text.contains("SOFTBANK") || text.contains("软银"),
+        RouteTag::Iij => text.contains("IIJ"),
+        RouteTag::DirectOpt => text.contains("直连优化"),
+        RouteTag::MobileOpt => text.contains("移动优化") || text.contains("移动快乐"),
+        RouteTag::International => {
+            text.contains("国际") || text.contains("BGP") || text.contains("GLOBAL")
+        }
+    }
+}
+
+// ---------- 场景判定（§1.5） ----------
+
+/// 亚太低延迟的地区代码
+const APAC_CODES: [&str; 7] = ["HK", "JP", "SG", "TW", "KR", "MY", "MO"];
+
+/// 欧美线路的地区代码。清单里的 `UK` 照上游保留：英国的代码是 GB，它匹配不到任何组
+const EU_US_CODES: [&str; 11] = [
+    "US", "DE", "GB", "UK", "NL", "FR", "CA", "FI", "CH", "PL", "RO",
+];
+
+/// 规格里的核心槽位标签（§1.1 的表）。不在此列的键，标签含「备注」的归备注，否则归附加规格
+const CORE_SLOT_LABELS: [&str; 15] = [
+    "CPU",
+    "处理器",
+    "内存",
+    "RAM",
+    "存储",
+    "硬盘",
+    "磁盘",
+    "DISK",
+    "带宽",
+    "BANDWIDTH",
+    "流量",
+    "TRAFFIC",
+    "IP",
+    "IP地址",
+    "IP 地址",
+];
+
+/// ISP / 家宽的子串关键词；文本须已转大写
+const ISP_HOME_SUBSTRINGS: [&str; 7] = [
+    "家宽",
+    "商宽",
+    "住宅",
+    "家庭宽带",
+    "RESIDENTIAL",
+    "AT&T",
+    "HINET",
+];
+
+/// ISP / 家宽的独立记号关键词（两侧不能是 ASCII 字母或数字）
+const ISP_HOME_TOKENS: [&str; 4] = ["ISP", "ATT", "HKT", "HKBN"];
+
+/// 套餐是否符合某个场景（§1.5）。仅看有货、只看售罄、只看关注走 SQL 条件，不在这里判断
+pub fn scene_matches(d: &Derived, scene: Scene) -> bool {
+    match scene {
+        // 解析结果是三网形态，且三家的值都命中精品线路
+        Scene::ChinaOpt => is_china_opt(&d.route),
+        Scene::Apac => APAC_CODES.contains(&d.region_code),
+        Scene::EuUs => EU_US_CODES.contains(&d.region_code),
+        Scene::IspHome => d.isp_home,
+        Scene::HasPromo => d.has_promo,
+        Scene::HasReview => d.has_review,
+    }
+}
+
+/// 三网优化：解析结果是三网形态，且电信、联通、移动三家的值都非空、都命中精品线路
+fn is_china_opt(route: &Route) -> bool {
+    match route {
+        Route::Carriers { ct, cu, cm } => [ct, cu, cm]
+            .iter()
+            .all(|value| !value.is_empty() && is_premium_route(value)),
+        _ => false,
+    }
+}
+
+/// 三网优化的精品线路清单：值转大写后命中任一条即算
+fn is_premium_route(value: &str) -> bool {
+    let value = value.to_uppercase();
+    contains_with_optional_space(&value, "CN2", "GIA")
+        || contains_with_optional_space(&value, "CTG", "GIA")
+        || contains_with_optional_space(&value, "CN2", "GT")
+        || contains_token_ci(&value, "CN2")
+        || contains_as_token(&value, "9929")
+        || value.contains("CUII")
+        || contains_as_token(&value, "10099")
+        || value.contains("CUG")
+        || value.contains("CMIN2")
+        || contains_as_token(&value, "58807")
+}
+
+/// 独立记号 `数字` 或 `AS` + `数字`（如 9929 / AS9929）
+fn contains_as_token(text: &str, digits: &str) -> bool {
+    contains_token_ci(text, digits) || contains_token_ci(text, &format!("AS{digits}"))
+}
+
+/// ISP / 家宽场景：把 ip_attr、系列名、套餐名、家宽备注、备注项的值、附加规格项的值拼成一段文本，
+/// 命中任一关键词即算（英文不分大小写）
+fn isp_home_of(input: &DeriveInput, home_attr: &[String]) -> bool {
+    let spec_texts = spec_entries(input.spec_json);
+    let mut parts: Vec<&str> = vec![input.ip_attr, input.series_name, input.name];
+    parts.extend(home_attr.iter().map(String::as_str));
+    parts.extend(
+        spec_texts
+            .iter()
+            .filter(|(label, _)| !is_label(label, &CORE_SLOT_LABELS))
+            .map(|(_, value)| value.as_str()),
+    );
+    has_isp_home_keyword(&parts.join(" ").to_uppercase())
+}
+
+/// ISP / 家宽的关键词：`双ISP` / `单ISP` 中间可有空白，另有子串关键词和独立记号关键词；文本须已转大写
+fn has_isp_home_keyword(text: &str) -> bool {
+    contains_with_optional_space(text, "双", "ISP")
+        || contains_with_optional_space(text, "单", "ISP")
+        || ISP_HOME_SUBSTRINGS
+            .iter()
+            .any(|&keyword| text.contains(keyword))
+        || ISP_HOME_TOKENS
+            .iter()
+            .any(|&token| contains_token_ci(text, token))
+}
+
+// ---------- 派生结果 ----------
+
+/// 一行套餐的派生输入（第一段查询读出的列）
+pub struct DeriveInput<'a> {
+    pub region_cn: &'a str,
+    pub route: &'a str,
+    pub ip_attr: &'a str,
+    pub promo: &'a str,
+    pub blog_url: &'a str,
+    pub price: &'a str,
+    pub unit: &'a str,
+    pub name: &'a str,
+    pub series_name: &'a str,
+    pub spec_json: &'a str,
+}
+
+/// 每行只算一次，筛选与计数共用
+#[derive(Debug, Clone, PartialEq)]
+pub struct Derived {
+    pub region_code: &'static str,
+    pub route: Route,
+    pub spec: SpecNumbers,
+    pub monthly_cny: Option<f64>,
+    pub isp_home: bool,
+    /// 含优惠码：promo 去掉首尾空白后非空
+    pub has_promo: bool,
+    /// 有测评报告：blog_url 去掉首尾空白后非空且不是 `#`
+    pub has_review: bool,
+}
+
+/// 把一行套餐的各列派生成筛选用的值，每项只算一次
+pub fn derive(input: &DeriveInput) -> Derived {
+    let parsed = parse_route(input.route);
+    let blog_url = input.blog_url.trim();
+    Derived {
+        region_code: region_code(input.region_cn),
+        isp_home: isp_home_of(input, &parsed.home_attr),
+        route: parsed.route,
+        spec: spec_numbers(input.spec_json),
+        monthly_cny: monthly_cny(input.price, input.unit),
+        has_promo: !input.promo.trim().is_empty(),
+        has_review: !blog_url.is_empty() && blog_url != "#",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,5 +873,147 @@ mod tests {
                 assert!((g - e).abs() < 1e-9, "{price} {unit}: {g} != {e}");
             }
         }
+    }
+
+    #[test]
+    fn region_code_table() {
+        let cases = [
+            ("香港", "HK"), ("美国", "US"), ("Los Angeles", "US"), ("大阪", "JP"),
+            ("日本东京", "JP"), ("新加坡", "SG"), ("德国", "DE"), ("英国", "GB"),
+            ("荷兰", "NL"), ("加拿大", "CA"), ("台湾", "TW"), ("马来西亚", "MY"),
+            ("韩国", "KR"), ("芬兰", "FI"), ("土耳其", "TR"), ("罗马尼亚", "RO"),
+            ("澳门", "MO"), ("玩具LXC", "TOY"), ("盲盒专区", "BLIND"),
+            ("香港/新加坡/日本", "MULTI"), // 带斜杠归多节点
+            ("多伦多", "MULTI"),           // 照搬上游的怪处：含「多」先归多节点
+            ("us", "US"),                  // 两个字母的关键词要求完全相等
+            ("Russia", "OTHER"),           // 不因为含 us 归到美国
+            ("", "OTHER"), ("火星", "OTHER"),
+        ];
+        for (text, code) in cases {
+            assert_eq!(region_code(text), code, "{text}");
+        }
+    }
+
+    #[test]
+    fn region_codes_are_in_display_order() {
+        assert_eq!(REGION_CODES.len(), 24);
+        assert_eq!(&REGION_CODES[..3], &["HK", "US", "JP"]);
+        assert_eq!(&REGION_CODES[21..], &["TOY", "BLIND", "MULTI"]);
+    }
+
+    #[test]
+    fn parse_route_table() {
+        use Route::*;
+        let carriers = |ct: &str, cu: &str, cm: &str| {
+            Carriers { ct: ct.into(), cu: cu.into(), cm: cm.into() }
+        };
+        let cases: [(&str, Route); 13] = [
+            ("", Empty),
+            ("电信/联通CN2GIA，移动CMIN2", carriers("CN2GIA", "CN2GIA", "CMIN2")),
+            ("电信 CN2 GIA / 联通 9929 / 移动 CMIN2", carriers("CN2 GIA", "9929", "CMIN2")),
+            ("三网CN2GIA", carriers("CN2GIA", "CN2GIA", "CN2GIA")),
+            ("三网9929优化", carriers("9929", "9929", "9929")),
+            ("9929", carriers("9929", "9929", "9929")),
+            ("CN2/LG线路", carriers("CN2", "CN2", "CN2")),
+            ("CN2GIA+9929+CMIN2", carriers("CN2GIA", "9929", "CMIN2")),
+            ("国际线路", carriers("国际线路", "国际线路", "国际线路")),
+            ("直连优化", Single("直连优化".into())),
+            ("IIJ", Single("IIJ".into())),
+            ("BGP线路", Single("BGP线路".into())),
+            ("移动快乐", Single("移动快乐".into())),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(parse_route(text).route, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn home_attr_is_split_from_route() {
+        use Route::*;
+        let p = parse_route("CN2GIA+双ISP");
+        assert_eq!(p.home_attr, vec!["双ISP".to_string()]);
+        assert_eq!(p.route, carriers_like("CN2GIA"));
+        // 「AT&T家宽」整体是一个片段，优先于里面的「家宽」
+        let p = parse_route("AT&T家宽");
+        assert_eq!(p.home_attr, vec!["AT&T家宽".to_string()]);
+        assert_eq!(p.route, Empty);
+    }
+
+    #[test]
+    fn route_matches_table() {
+        let m = |text: &str, tag: &str| {
+            route_matches(&parse_route(text).route, RouteTag::parse(tag).unwrap())
+        };
+        assert!(m("CN2GIA+9929+CMIN2", "CN2GIA") && m("CN2GIA+9929+CMIN2", "9929") && m("CN2GIA+9929+CMIN2", "CMIN2"));
+        assert!(m("电信 CN2 GIA / 联通 9929 / 移动 CMIN2", "CN2GIA"));
+        assert!(m("CN2/LG线路", "CN2") && !m("CN2/LG线路", "CN2GIA") && !m("CN2/LG线路", "CN2GT"));
+        assert!(!m("CN2GIA+9929+CMIN2", "CN2")); // CN2 不命中 CN2GIA
+        assert!(!m("CN2GT+10099+CMI", "CN2") && m("CN2GT+10099+CMI", "CN2GT"));
+        assert!(m("CTGGIA+10099+CMI", "CTGGIA") && m("CTGGIA+10099+CMI", "CMI") && !m("CTGGIA+10099+CMI", "CN2"));
+        assert!(!m("CN2GIA+9929+CMIN2", "CMI")); // CMI 不命中 CMIN2
+        assert!(m("CN2GT+10099+CMI", "10099") && m("163+4837+CMI", "4837"));
+        assert!(m("Softbank", "Softbank") && m("软银", "Softbank"));
+        assert!(m("直连优化", "直连优化"));
+        assert!(m("移动快乐", "移动优化") && m("移动优化", "移动优化"));
+        assert!(m("国际线路", "国际线路") && m("BGP线路", "国际线路") && m("Global", "国际线路") && !m("IIJ", "国际线路"));
+        assert!(m("IIJ", "IIJ"));
+        assert!(!m("", "CN2GIA") && !m("普通直连", "CN2GIA"));
+    }
+
+    fn carriers_like(v: &str) -> Route {
+        Route::Carriers { ct: v.into(), cu: v.into(), cm: v.into() }
+    }
+
+    // 简报原文是 fn input(region_cn: &str, route: &str) -> DeriveInput<'_>，两个入参生命周期不同，
+    // 返回位置的 '_ 推断不出来（E0106），按编译器建议写成具名生命周期；语义不变
+    fn input<'a>(region_cn: &'a str, route: &'a str) -> DeriveInput<'a> {
+        DeriveInput {
+            region_cn, route, ip_attr: "", promo: "", blog_url: "", price: "", unit: "",
+            name: "", series_name: "", spec_json: "{}",
+        }
+    }
+
+    #[test]
+    fn region_and_carrier_scenes() {
+        let has = |region_cn: &str, route: &str, s: &str| {
+            scene_matches(&derive(&input(region_cn, route)), Scene::parse(s).unwrap())
+        };
+        assert!(has("香港", "", "apac") && has("大阪", "", "apac") && has("澳门", "", "apac"));
+        assert!(!has("美国", "", "apac") && !has("香港/新加坡/日本", "", "apac"));
+        assert!(has("美国", "", "eu_us") && has("Los Angeles", "", "eu_us") && has("罗马尼亚", "", "eu_us"));
+        assert!(!has("日本", "", "eu_us") && !has("澳大利亚", "", "eu_us"));
+        assert!(has("美国", "CN2GIA+9929+CMIN2", "china_opt"));
+        assert!(has("美国", "三网9929优化", "china_opt"));
+        assert!(has("美国", "电信/联通CN2GIA，移动CMIN2", "china_opt"));
+        assert!(!has("美国", "CN2GT+10099+CMI", "china_opt")); // 移动只有普通 CMI，不算精品
+        assert!(!has("美国", "163+4837+CMI", "china_opt"));
+        assert!(!has("美国", "直连优化", "china_opt") && !has("美国", "", "china_opt"));
+    }
+
+    #[test]
+    fn isp_home_table() {
+        let isp = |ip_attr: &str, name: &str, series_name: &str, route: &str, spec_json: &str| {
+            let i = DeriveInput { ip_attr, name, series_name, spec_json, ..input("美国", route) };
+            scene_matches(&derive(&i), Scene::IspHome)
+        };
+        assert!(isp("", "", "", "", r#"{"💻 CPU":"1核","🏠 IP 属性":"GLBB家宽"}"#)); // 附加规格里的 IP 属性
+        assert!(isp("", "", "", "", r#"{"📝 备注":"IP为GTT伪家宽","💻 CPU":"1核"}"#)); // 备注里的家宽
+        assert!(isp("动态家宽", "", "", "", "{}"));                                   // ip_attr
+        assert!(isp("", "AT&T 独享线路", "", "", "{}"));                              // 套餐名
+        assert!(isp("", "", "", "CN2GIA+双ISP", "{}"));                               // 从线路文本里剥出来的家宽属性
+        assert!(!isp("", "", "", "CN2GIA+9929+CMIN2", "{}"));
+        assert!(!isp("", "洛杉矶4837", "圣何塞4837", "", r#"{"💻 CPU":"1核"}"#));
+    }
+
+    #[test]
+    fn promo_and_review_scenes() {
+        let mut i = input("美国", "");
+        assert!(!scene_matches(&derive(&i), Scene::HasPromo) && !scene_matches(&derive(&i), Scene::HasReview));
+        i.promo = "NEW10";
+        assert!(scene_matches(&derive(&i), Scene::HasPromo));
+        i.blog_url = "#";
+        assert!(!scene_matches(&derive(&i), Scene::HasReview)); // 只有占位符不算有测评
+        i.blog_url = "https://example.com/review";
+        assert!(scene_matches(&derive(&i), Scene::HasReview));
     }
 }
