@@ -238,7 +238,14 @@ function Chip({
   children: ReactNode;
 }) {
   return (
-    <Button shape="round" size="small" type={selected ? "primary" : "default"} onClick={onClick}>
+    <Button
+      shape="round"
+      size="small"
+      type={selected ? "primary" : "default"}
+      // 选中与否不能只靠颜色区分：读屏软件靠 aria-pressed 读出「已按下」
+      aria-pressed={!!selected}
+      onClick={onClick}
+    >
       <>
         {children}
         {count !== undefined && <span style={chipCountStyle}>{count}</span>}
@@ -353,6 +360,8 @@ export function FilterPanel({
     value.region !== null && !head.some((r) => r.code === value.region)
       ? [...head, regions.find((r) => r.code === value.region) ?? { code: value.region, count: 0 }]
       : head;
+  // 「更多地区」的数量按真正收起的算：收起时补在末尾的已选分组已经显示出来了，不能再算进「更多」里
+  const hiddenRegionCount = regions.length - shownRegions.length;
   // 已选中的标签再点不回调；没选地区时点「全部」也不回调，免得白查一次
   const selectRegion = (code: string) => {
     if (value.region !== code) onChange({ ...value, region: code });
@@ -450,7 +459,7 @@ export function FilterPanel({
               <Chip onClick={() => setRegionsExpanded((expanded) => !expanded)}>
                 {regionsExpanded
                   ? t("products.filter.fewerRegions")
-                  : t("products.filter.moreRegions", { count: regions.length - COLLAPSED_REGION_COUNT })}
+                  : t("products.filter.moreRegions", { count: hiddenRegionCount })}
               </Chip>
             )}
           </ChipRow>

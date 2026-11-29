@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { App } from "antd";
 import { I18nextProvider } from "react-i18next";
@@ -149,6 +149,12 @@ describe("Products", { timeout: 60_000 }, () => {
     await lastQueryHas({ scenes: ["china_opt"], offset: 0 });
     // 联动计数按同一组条件查
     expect(filterStats).toHaveBeenLastCalledWith(expect.objectContaining({ scenes: ["china_opt"] }));
+    // 但只带筛选条件，不带排序和分页
+    const statsCalls = vi.mocked(filterStats).mock.calls;
+    const statsQuery = statsCalls[statsCalls.length - 1]?.[0];
+    expect(statsQuery).not.toHaveProperty("sort");
+    expect(statsQuery).not.toHaveProperty("limit");
+    expect(statsQuery).not.toHaveProperty("offset");
   });
 
   it("选商家后地区和线路条件保持", async () => {
@@ -168,6 +174,11 @@ describe("Products", { timeout: 60_000 }, () => {
     const user = userEvent.setup();
     renderPage();
     await screen.findByText("共 60 款");
+    // 先换成非默认排序，否则分不清排序是「没动」还是「被重置回默认」。
+    // 排序下拉在结果行里，没有可访问名称，按所在的行找（分页条的每页条数也是下拉）
+    await user.click(within(screen.getByText("共 60 款").parentElement!).getByRole("combobox"));
+    await user.click(await screen.findByText("价格从低到高"));
+    await lastQueryHas({ sort: "price_asc" });
     await user.click(screen.getByRole("button", { name: "三网优化" }));
     await lastQueryHas({ scenes: ["china_opt"] });
     await user.click(screen.getByRole("button", { name: /美国/ }));
@@ -182,7 +193,7 @@ describe("Products", { timeout: 60_000 }, () => {
       scenes: [],
       q: null,
       offset: 0,
-      sort: "default",
+      sort: "price_asc",
     });
     expect(screen.getByRole("checkbox", { name: "云悠" })).not.toBeChecked();
   });

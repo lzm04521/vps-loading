@@ -119,6 +119,24 @@ describe("FilterPanel", () => {
     expect(chip(/^CTGGIA[ ]*0$/)).toBeInTheDocument();
   });
 
+  it("线路标签：点标签回传线路，点「全部线路」清空", async () => {
+    const user = userEvent.setup();
+    const { onChange, select } = renderPanel();
+    await user.click(chip(/^CN2GIA/));
+    expect(onChange).toHaveBeenLastCalledWith({ ...DEFAULT_FILTERS, route: "CN2GIA" });
+    select({ ...DEFAULT_FILTERS, route: "CN2GIA" });
+    // 已选中的标签再点不回调，免得白查一次
+    onChange.mockClear();
+    await user.click(chip(/^CN2GIA/));
+    expect(onChange).not.toHaveBeenCalled();
+    await user.click(chip(/^全部线路/));
+    expect(onChange).toHaveBeenLastCalledWith({ ...DEFAULT_FILTERS, route: null });
+    select(DEFAULT_FILTERS);
+    onChange.mockClear();
+    await user.click(chip(/^全部线路/));
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   it("配置与预算：角标显示已设项数，选一档回传对应条件", async () => {
     const user = userEvent.setup();
     const { onChange, select } = renderPanel();
@@ -136,6 +154,20 @@ describe("FilterPanel", () => {
     expect(await screen.findByText("1 Gbps+")).toBeInTheDocument();
     expect(screen.getByText("2.5 Gbps+")).toBeInTheDocument();
     expect(screen.queryByText("1000 Mbps+")).toBeNull();
+  });
+
+  it("配置抽屉里选回「不限」回传空值", async () => {
+    const user = userEvent.setup();
+    const { onChange, select } = renderPanel();
+    await user.click(chip(/配置与预算/));
+    // 选项按 role 找：没设条件的下拉当前值都显示「不限」，按文字找会撞上
+    await user.click(screen.getByRole("combobox", { name: "内存 至少" }));
+    await user.click(await screen.findByRole("option", { name: "2 GB+" }));
+    expect(onChange).toHaveBeenLastCalledWith({ ...DEFAULT_FILTERS, minRamGb: 2 });
+    select({ ...DEFAULT_FILTERS, minRamGb: 2 });
+    await user.click(screen.getByRole("combobox", { name: "内存 至少" }));
+    await user.click(await screen.findByRole("option", { name: "不限" }));
+    expect(onChange).toHaveBeenLastCalledWith({ ...DEFAULT_FILTERS, minRamGb: null });
   });
 
   it("重置筛选：回调一次，并清掉输入框和还没触发的搜索", () => {
