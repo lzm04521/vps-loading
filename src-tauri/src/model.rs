@@ -316,6 +316,7 @@ pub struct ProductQuery {
     pub status: String,
     /// 供应商多选；None 或空数组 = 不过滤
     pub vendors: Option<Vec<String>>,
+    /// 地区分组代码（如 US、HK、MULTI）
     pub region: Option<String>,
     pub q: Option<String>,
     pub min_price: Option<f64>,
@@ -324,6 +325,16 @@ pub struct ProductQuery {
     pub sort: String,
     pub limit: i64,
     pub offset: i64,
+    /// 场景白名单，全部要满足；取值见 Scene
+    pub scenes: Vec<String>,
+    /// 线路标签，取值见 RouteTag
+    pub route: Option<String>,
+    pub min_cpu: Option<f64>,            // 核
+    pub min_ram_gb: Option<f64>,         // GB
+    pub min_disk_gb: Option<f64>,        // GB
+    pub min_bandwidth_mbps: Option<f64>, // Mbps
+    pub min_traffic_gb: Option<f64>,     // GB
+    pub max_monthly_cny: Option<f64>,    // 月均人民币上限
 }
 
 impl Default for ProductQuery {
@@ -339,6 +350,14 @@ impl Default for ProductQuery {
             sort: "default".into(),
             limit: 60,
             offset: 0,
+            scenes: Vec::new(),
+            route: None,
+            min_cpu: None,
+            min_ram_gb: None,
+            min_disk_gb: None,
+            min_bandwidth_mbps: None,
+            min_traffic_gb: None,
+            max_monthly_cny: None,
         }
     }
 }
@@ -397,6 +416,29 @@ pub struct RegionStat {
     pub region_cn: String,
     pub total: i64,
     pub ok: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilterStats {
+    pub region_total: i64,
+    pub regions: Vec<RegionChip>,
+    pub route_total: i64,
+    pub routes: Vec<RouteChip>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegionChip {
+    pub code: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteChip {
+    pub tag: String,
+    pub count: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -9,8 +9,8 @@ use crate::config::ConfigStore;
 use crate::logging::LogReloadHandle;
 use crate::model::{
     AppConfig, AppSettings, Channel, CollectResult, ConfigInput, ConfigView, EventType,
-    LegacyImportReport, NotifyTestResult, PollView, ProductPage, ProductQuery, RegionStat, Rule,
-    RuleInput, StatusEvent, SummaryView, VendorStat, EventView, AlertView, HistoryView,
+    LegacyImportReport, NotifyTestResult, PollView, ProductPage, ProductQuery, RegionStat, RouteTag,
+    Rule, RuleInput, Scene, StatusEvent, SummaryView, VendorStat, EventView, AlertView, HistoryView,
 };
 use crate::monitor::alerts;
 use crate::monitor::engine::StatusSink;
@@ -94,6 +94,7 @@ pub fn summary_get(state: State<'_, AppState>) -> Result<SummaryView, String> {
 
 #[tauri::command]
 pub fn products_list(state: State<'_, AppState>, query: ProductQuery) -> Result<ProductPage, String> {
+    validate_query(&query)?;
     state.db.query_products(&query).map_err(db_err)
 }
 
@@ -165,6 +166,21 @@ pub fn polls_list(state: State<'_, AppState>, limit: Option<i64>) -> Result<Vec<
 }
 
 // ---------- 规则 ----------
+
+/// 库存查询入参校验：场景、线路取值必须在合法清单里
+fn validate_query(query: &ProductQuery) -> Result<(), String> {
+    for s in &query.scenes {
+        if Scene::parse(s).is_none() {
+            return Err(ipc_err("QUERY_INVALID", format!("未知场景：{s}")));
+        }
+    }
+    if let Some(r) = &query.route
+        && RouteTag::parse(r).is_none()
+    {
+        return Err(ipc_err("QUERY_INVALID", format!("未知线路：{r}")));
+    }
+    Ok(())
+}
 
 fn validate_rule(input: &RuleInput) -> Result<(), String> {
     let name = input.name.trim();
@@ -550,6 +566,25 @@ mod tests {
         r.min_price_usd = Some(10.0);
         r.max_price_usd = Some(5.0);
         assert!(validate_rule(&r).is_err());
+    }
+
+    #[test]
+    fn query_validation() {
+        let mut q = ProductQuery::default();
+        assert!(validate_query(&q).is_ok());
+        q.scenes = vec!["china_opt".into(), "has_promo".into()];
+        q.route = Some("CN2GIA".into());
+        assert!(validate_query(&q).is_ok());
+        let q = ProductQuery {
+            scenes: vec!["china_opt".into(), "bogus".into()],
+            ..Default::default()
+        };
+        assert!(validate_query(&q).unwrap_err().contains("QUERY_INVALID"));
+        let q = ProductQuery {
+            route: Some("bogus".into()),
+            ..Default::default()
+        };
+        assert!(validate_query(&q).unwrap_err().contains("QUERY_INVALID"));
     }
 
     #[test]
