@@ -157,9 +157,11 @@ describe("Products", { timeout: 60_000 }, () => {
     await screen.findByText("共 60 款");
     await user.click(screen.getByRole("button", { name: /美国/ }));
     await lastQueryHas({ region: "US" });
+    await user.click(screen.getByRole("button", { name: /^CN2GIA/ }));
+    await lastQueryHas({ region: "US", route: "CN2GIA" });
     await user.click(await screen.findByRole("checkbox", { name: "云悠" }));
-    // 商家是独立的一组条件，不冲掉筛选面板里的地区
-    await lastQueryHas({ vendors: ["yunyoo"], region: "US" });
+    // 商家是独立的一组条件，不冲掉筛选面板里的地区和线路
+    await lastQueryHas({ vendors: ["yunyoo"], region: "US", route: "CN2GIA" });
   });
 
   it("重置筛选清空全部条件含商家，排序不动", async () => {
