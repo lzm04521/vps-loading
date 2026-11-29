@@ -124,12 +124,15 @@ fn unit_after(rest: &str) -> &str {
     &rest[..end]
 }
 
-/// 内存 / 存储 / 流量：单位 MB、M 除以 1024，TB、T 乘 1024，其余（含没有单位）按 GB
+/// 内存 / 存储 / 流量：单位按前缀匹配、不分大小写（同上游）：以 T 开头乘 1024，以 M 开头除以 1024，
+/// 其余（含 G 开头和没有单位）按 GB；如 `512MiB` → 0.5、`1.5TiB` → 1536、`500GiB` → 500
 fn gigabytes(value: f64, unit: &str) -> f64 {
-    match unit.to_ascii_uppercase().as_str() {
-        "MB" | "M" => value / 1024.0,
-        "TB" | "T" => value * 1024.0,
-        _ => value,
+    if unit.starts_with(['T', 't']) {
+        value * 1024.0
+    } else if unit.starts_with(['M', 'm']) {
+        value / 1024.0
+    } else {
+        value
     }
 }
 
@@ -208,9 +211,9 @@ fn billing_months(unit: &str) -> Option<f64> {
     }
     let unit = unit.strip_suffix('付').unwrap_or(unit);
     let lower = unit.to_lowercase();
-    // 「数字 + 年」→ 数字 × 12，如 5年
+    // 「数字 + 年」→ 数字 × 12（中间允许空白），如 5年、3 年
     let numbered_years = first_number(unit)
-        .filter(|(_, rest)| rest.starts_with('年'))
+        .filter(|(_, rest)| rest.trim_start().starts_with('年'))
         .map(|(years, _)| years * 12.0);
     if unit.contains("一次") {
         None
@@ -252,6 +255,7 @@ mod tests {
             (r#"{"备注":"建站机","IP地址":"IPv4"}"#, 0.0, 0.0, 0.0, 0.0, 0.0), // 只有备注和 IP
             ("not json", 0.0, 0.0, 0.0, 0.0, 0.0), // 非法 JSON 不 panic
             (r#"{"CPU":2,"内存":4}"#, 2.0, 4.0, 0.0, 0.0, 0.0), // 数值型的值
+            (r#"{"内存":"512MiB","存储":"1.5TiB","流量":"500GiB","带宽":"2.5GiB"}"#, 0.0, 0.5, 1536.0, 2500.0, 500.0), // 单位按前缀匹配，同上游
         ];
         for (json, cpu, ram_gb, disk_gb, bandwidth_mbps, traffic_gb) in cases {
             let n = spec_numbers(json);
@@ -281,6 +285,8 @@ mod tests {
             ("$0", "月", None),                   // 金额为 0
             ("¥100", "一次", None),               // 一次性付费
             ("", "月", None),
+            ("$120", "3年", Some(24.2)),          // 数字年数：36 个月
+            ("$120", "3 年", Some(24.2)),         // 数字和「年」之间允许空白
         ];
         for (price, unit, expected) in cases {
             let got = monthly_cny(price, unit);
