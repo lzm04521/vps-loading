@@ -241,8 +241,9 @@ fn billing_months(unit: &str) -> Option<f64> {
 
 // ---------- 文本匹配小工具（§1.6） ----------
 // 规则只有三类：子串包含、独立记号（两侧不是 ASCII 字母或数字）、可选空白，一律手写扫描，不用正则库。
-// 「英文不分大小写」只折叠 ASCII 字母，汉字按字节原样比较。边界判断也只认 ASCII 字母和数字，
-// 不能用 `is_alphanumeric`：它把汉字也算字母，紧贴汉字的记号（如 `三网9929优化` 里的 9929）会判不上。
+// 带 `_ci` 的函数英文不分大小写：只折叠 ASCII 字母，汉字按字节原样比较（家宽属性片段例外，区分大小写，
+// 见 `leftmost_home_attr`）。边界判断只认 ASCII 字母和数字，不能用 `is_alphanumeric`：它把汉字也算字母，
+// 紧贴汉字的记号（如 `三网9929优化` 里的 9929）会判不上。
 
 /// `pattern` 在 `text[at..]` 处是否匹配，英文不分大小写；匹配返回结束位置
 fn match_ci_at(text: &str, at: usize, pattern: &str) -> Option<usize> {
@@ -267,9 +268,9 @@ fn is_token_edge(next: Option<char>) -> bool {
     next.is_none_or(|c| !c.is_ascii_alphanumeric())
 }
 
-/// 记号在 `text[at..]` 处是否作为独立记号出现；是则返回记号结束位置。
+/// 记号文本在 `text[at..]` 处是否匹配（不管两侧）；是则返回记号结束位置。
 /// 记号内的空格对应零个或多个空白（`CN2 GIA` 也匹配 `CN2GIA`）。
-fn token_at_ci(text: &str, token: &str, at: usize) -> Option<usize> {
+fn token_text_at_ci(text: &str, token: &str, at: usize) -> Option<usize> {
     let mut parts = token.split(' ');
     let mut end = match_ci_at(text, at, parts.next()?)?;
     for part in parts {
@@ -280,6 +281,15 @@ fn token_at_ci(text: &str, token: &str, at: usize) -> Option<usize> {
             .sum::<usize>();
         end = match_ci_at(text, end, part)?;
     }
+    Some(end)
+}
+
+/// 记号在 `text[at..]` 处是否作为独立记号出现（两侧不是 ASCII 字母或数字）；是则返回记号结束位置。
+/// 要求独立记号的地方都用它：对应表规则（`route_from_table`）、线路标签匹配（`route_matches`）、
+/// 精品线路清单（`is_premium_route`）、ISP / 家宽的独立记号关键词。
+/// 「三网」和「运营商标签 + 若干非分隔符字符 + 线路记号」两条规则不要求边界，用 `token_text_at_ci`
+fn token_at_ci(text: &str, token: &str, at: usize) -> Option<usize> {
+    let end = token_text_at_ci(text, token, at)?;
     let bounded =
         is_token_edge(text[..at].chars().next_back()) && is_token_edge(text[end..].chars().next());
     bounded.then_some(end)
@@ -362,11 +372,12 @@ const REGION_GROUPS: [(&str, &[&str]); 24] = [
     ("EVENT", &["活动专区"]),
 ];
 
-/// 地区文本 → 地区分组代码：空串 → OTHER；含 `/` 或「多」→ MULTI；否则按表顺序逐组、逐关键词判断，
-/// 命中即返回该组；都没中 → OTHER。
+/// 地区文本 → 地区分组代码：先去掉首尾空白（同上游）；空串 → OTHER；含 `/` 或「多」→ MULTI；
+/// 否则按表顺序逐组、逐关键词判断，命中即返回该组；都没中 → OTHER。
 /// 关键词是 1~2 个英文字母时要求完全相等（`us` 不匹配 `Russia`），否则要求包含；英文不分大小写。
 /// 「含『多』→ 多节点」排在关键词匹配之前，所以「多伦多」归多节点：照搬上游的怪处，不修。
 pub fn region_code(region_cn: &str) -> &'static str {
+    let region_cn = region_cn.trim();
     if region_cn.is_empty() {
         return "OTHER";
     }
@@ -396,7 +407,7 @@ fn keyword_hits(text: &str, keyword: &str) -> bool {
 
 // ---------- 线路解析（§1.4） ----------
 
-/// 家宽属性片段，按此顺序取第一个命中的；英文不分大小写
+/// 家宽属性片段，按此顺序取第一个命中的；区分大小写（同上游：`ISP`、`AT&T` 都是大写）
 const HOME_ATTRS: [&str; 9] = [
     "AT&T家宽",
     "动态家宽",
@@ -495,12 +506,14 @@ fn split_home_attr(text: &str) -> (String, Vec<String>) {
 }
 
 /// 文本最左边的家宽属性片段：(位置, 清单里的片段, 结束位置)；同一位置多个片段能匹配时按清单顺序，
-/// 所以「AT&T家宽」整体是一个片段，不会被里面的「家宽」抢先
+/// 所以「AT&T家宽」整体是一个片段，不会被里面的「家宽」抢先。片段区分大小写（同上游）
 fn leftmost_home_attr(text: &str) -> Option<(usize, &'static str, usize)> {
     text.char_indices().find_map(|(at, _)| {
-        HOME_ATTRS
-            .iter()
-            .find_map(|&pattern| match_ci_at(text, at, pattern).map(|end| (at, pattern, end)))
+        HOME_ATTRS.iter().find_map(|&pattern| {
+            text[at..]
+                .starts_with(pattern)
+                .then(|| (at, pattern, at + pattern.len()))
+        })
     })
 }
 
@@ -514,9 +527,10 @@ fn parse_route_line(line: &str) -> Route {
     if line.eq_ignore_ascii_case("国际线路") || line.eq_ignore_ascii_case(TIER1_INTERNATIONAL) {
         return all_carriers("国际线路");
     }
-    // 以「三网」开头：后面的文本以某个线路记号开头就取该记号，否则取整段 → 三网都是这个值
+    // 以「三网」开头：后面的文本以某个线路记号开头就取该记号，否则取整段 → 三网都是这个值。
+    // 记号不要求两侧是边界，同标签规则
     if let Some(rest) = line.strip_prefix("三网").map(str::trim_start) {
-        let value = match first_token_from(rest, 0) {
+        let value = match first_token_text_from(rest, 0) {
             Some((0, end)) => &rest[..end],
             _ => rest,
         };
@@ -573,7 +587,8 @@ fn all_carriers(value: &str) -> Route {
 }
 
 /// 「标签 + 若干非分隔符字符 + 线路记号」：从标签之后逐个位置向后找，第一个能让某个记号匹配的位置
-/// 就是命中位置（相当于上游正则的懒惰匹配）；中途遇到分隔符就不算，换标签的下一处。返回记下的记号文本
+/// 就是命中位置（相当于上游正则的懒惰匹配）；记号不要求两侧是边界（同上游）；中途遇到分隔符就不算，
+/// 换标签的下一处。返回记下的记号文本
 fn route_after_label(line: &str, label: &str) -> Option<String> {
     let mut from = 0;
     while let Some(at) = line[from..].find(label) {
@@ -585,7 +600,7 @@ fn route_after_label(line: &str, label: &str) -> Option<String> {
                 .take_while(|c| !LABEL_SEPARATORS.contains(c))
                 .map(char::len_utf8)
                 .sum::<usize>();
-        if let Some((token_at, end)) = first_token_from(&line[..stop], start) {
+        if let Some((token_at, end)) = first_token_text_from(&line[..stop], start) {
             return Some(line[token_at..end].to_string());
         }
         from = start;
@@ -593,21 +608,24 @@ fn route_after_label(line: &str, label: &str) -> Option<String> {
     None
 }
 
-/// 还没确定的运营商：按对应表的顺序，在整行里找第一个独立出现的记号，返回记号文本
+/// 还没确定的运营商：按对应表的顺序，在整行里找第一个独立出现的记号（两侧不能是 ASCII 字母或数字，
+/// 同上游），返回记号文本
 fn route_from_table(line: &str, tokens: &[&str]) -> Option<String> {
     tokens
         .iter()
         .find_map(|&token| find_token_ci(line, token).map(|(at, end)| line[at..end].to_string()))
 }
 
-/// 从 `from` 起第一个有线路记号匹配的位置，返回记号区间；同一位置多个记号能匹配时按记号表顺序
-fn first_token_from(text: &str, from: usize) -> Option<(usize, usize)> {
+/// 从 `from` 起第一个有线路记号文本匹配的位置，返回记号区间；同一位置多个记号能匹配时按记号表顺序。
+/// 不要求记号两侧是边界（同上游）：「三网」和「标签 + 若干非分隔符字符 + 线路记号」两条规则用它；
+/// 对应表那条规则要求边界，用 `find_token_ci`
+fn first_token_text_from(text: &str, from: usize) -> Option<(usize, usize)> {
     text.char_indices()
         .skip_while(|(at, _)| *at < from)
         .find_map(|(at, _)| {
             ROUTE_TOKENS
                 .iter()
-                .find_map(|&token| token_at_ci(text, token, at).map(|end| (at, end)))
+                .find_map(|&token| token_text_at_ci(text, token, at).map(|end| (at, end)))
         })
 }
 
@@ -888,6 +906,7 @@ mod tests {
             ("Russia", "OTHER"),           // 不因为含 us 归到美国
             ("", "OTHER"), ("火星", "OTHER"),
             ("活动专区", "EVENT"),
+            ("  美国  ", "US"),   // 见第 3 条
         ];
         for (text, code) in cases {
             assert_eq!(region_code(text), code, "{text}");
@@ -907,7 +926,7 @@ mod tests {
         let carriers = |ct: &str, cu: &str, cm: &str| {
             Carriers { ct: ct.into(), cu: cu.into(), cm: cm.into() }
         };
-        let cases: [(&str, Route); 13] = [
+        let cases: [(&str, Route); 21] = [
             ("", Empty),
             ("电信/联通CN2GIA，移动CMIN2", carriers("CN2GIA", "CN2GIA", "CMIN2")),
             ("电信 CN2 GIA / 联通 9929 / 移动 CMIN2", carriers("CN2 GIA", "9929", "CMIN2")),
@@ -921,6 +940,14 @@ mod tests {
             ("IIJ", Single("IIJ".into())),
             ("BGP线路", Single("BGP线路".into())),
             ("移动快乐", Single("移动快乐".into())),
+            ("联通 4837 三网优化回程", carriers("4837", "4837", "4837")),   // 只识别出联通且是 4837 → 三网都是 4837
+            ("9929+CMIN2", carriers("9929", "9929", "CMIN2")),               // 没有电信但有联通和移动 → 电信取联通的值
+            ("电信CN2GIA 联通9929", carriers("CN2GIA", "9929", "")),          // 只识别两家，第三家留空
+            ("Tier 1 国际线路", carriers("国际线路", "国际线路", "国际线路")),
+            ("三网优化", carriers("优化", "优化", "优化")),                   // 「三网」后面不是记号时取整段
+            ("家宽+双isp", Single("双isp".into())),                          // 见第 4 条
+            ("+++", Empty),                                                   // 只有分隔符 → 无线路
+            ("联通AS9929", carriers("", "9929", "")),                         // 见第 2 条
         ];
         for (text, expected) in cases {
             assert_eq!(parse_route(text).route, expected, "{text}");
@@ -937,6 +964,8 @@ mod tests {
         let p = parse_route("AT&T家宽");
         assert_eq!(p.home_attr, vec!["AT&T家宽".to_string()]);
         assert_eq!(p.route, Empty);
+        // 片段区分大小写（同上游）：小写的 双isp 不剥
+        assert_eq!(parse_route("家宽+双isp").home_attr, vec!["家宽".to_string()]);
     }
 
     #[test]
@@ -958,6 +987,8 @@ mod tests {
         assert!(m("国际线路", "国际线路") && m("BGP线路", "国际线路") && m("Global", "国际线路") && !m("IIJ", "国际线路"));
         assert!(m("IIJ", "IIJ"));
         assert!(!m("", "CN2GIA") && !m("普通直连", "CN2GIA"));
+        assert!(m("cn2 gia+9929+cmin2", "CN2GIA") && m("cn2 gia+9929+cmin2", "CMIN2") && m("softbank", "Softbank")); // 记号不分大小写
+        assert!(m("联通 4837 三网优化回程", "4837"));
     }
 
     fn carriers_like(v: &str) -> Route {
@@ -1003,6 +1034,7 @@ mod tests {
         assert!(isp("", "", "", "CN2GIA+双ISP", "{}"));                               // 从线路文本里剥出来的家宽属性
         assert!(!isp("", "", "", "CN2GIA+9929+CMIN2", "{}"));
         assert!(!isp("", "洛杉矶4837", "圣何塞4837", "", r#"{"💻 CPU":"1核"}"#));
+        assert!(!isp("", "", "", "", r#"{"💻 CPU":"1核","IP":"住宅IP"}"#)); // IP 槽位不进 ISP / 家宽 的文本（上游把 IP 归核心槽位）
     }
 
     #[test]
