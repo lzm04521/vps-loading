@@ -184,6 +184,7 @@
       "gbAtLeast": "{{n}} GB+",
       "tbAtLeast": "{{n}} TB+",
       "mbpsAtLeast": "{{n}} Mbps+",
+      "gbpsAtLeast": "{{n}} Gbps+",
       "budgetAtMost": "≤ ¥{{n}} /mo"
     }
   },

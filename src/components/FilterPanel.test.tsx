@@ -131,6 +131,11 @@ describe("FilterPanel", () => {
     expect(onChange).toHaveBeenLastCalledWith({ ...DEFAULT_FILTERS, minRamGb: 2 });
     select({ ...DEFAULT_FILTERS, minRamGb: 2 });
     expect(screen.getByText("1")).toBeInTheDocument(); // 角标：已设 1 项
+    // 满千的带宽档位按设计文档显示成 Gbps
+    await user.click(screen.getByRole("combobox", { name: "带宽 至少" }));
+    expect(await screen.findByText("1 Gbps+")).toBeInTheDocument();
+    expect(screen.getByText("2.5 Gbps+")).toBeInTheDocument();
+    expect(screen.queryByText("1000 Mbps+")).toBeNull();
   });
 
   it("重置筛选：回调一次，并清掉输入框和还没触发的搜索", () => {
@@ -228,6 +233,15 @@ describe("FilterPanel", () => {
       });
       expect(onChange).toHaveBeenCalledTimes(1);
       expect(onChange).toHaveBeenLastCalledWith({ ...DEFAULT_FILTERS, q: "香" });
+      // 组字途中失焦、结束事件没有送达：搜索仍要能用
+      fireEvent.compositionStart(search());
+      fireEvent.change(search(), { target: { value: "xi" } });
+      fireEvent.blur(search());
+      fireEvent.change(search(), { target: { value: "x" } });
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(onChange).toHaveBeenLastCalledWith({ ...DEFAULT_FILTERS, q: "x" });
     } finally {
       vi.useRealTimers();
     }

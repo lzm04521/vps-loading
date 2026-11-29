@@ -135,7 +135,12 @@ const CONFIG_FIELDS: { field: NumericField; id: string; labelKey: string; option
     field: "minBandwidthMbps",
     id: "filter-bandwidth",
     labelKey: "products.filter.bandwidth",
-    options: ranks("products.filter.mbpsAtLeast", 100, 200, 500, 1000, 2500),
+    // 满 1000 Mbps 的档位按设计文档显示成 Gbps，回传给后端的仍是 Mbps
+    options: [
+      ...ranks("products.filter.mbpsAtLeast", 100, 200, 500),
+      { value: 1000, n: 1, labelKey: "products.filter.gbpsAtLeast" },
+      { value: 2500, n: 2.5, labelKey: "products.filter.gbpsAtLeast" },
+    ],
   },
   {
     field: "minTrafficGb",
@@ -309,6 +314,12 @@ export function FilterPanel({
     queueSearch(e.currentTarget.value);
   };
 
+  // 组字途中失焦（点别处、切窗口）时结束事件可能不来：失焦就复位标志，
+  // 否则之后每次输入和回车都不再搜
+  const onSearchBlur = () => {
+    composing.current = false;
+  };
+
   const onPressEnter = (e: ReactKeyboardEvent<HTMLInputElement>) => {
     // 组字中按回车是在确认候选字，不是要搜索：等 compositionend 再搜
     if (composing.current) return;
@@ -316,9 +327,10 @@ export function FilterPanel({
     reportSearch(e.currentTarget.value);
   };
 
-  // 只清输入框和还没触发的搜索；筛选状态由调用方重置
+  // 只清输入框、还没触发的搜索和组字标志；筛选状态由调用方重置
   const reset = () => {
     clearTimeout(timer.current);
+    composing.current = false;
     setKeyword("");
     onReset();
   };
@@ -375,6 +387,7 @@ export function FilterPanel({
             composing.current = true;
           }}
           onCompositionEnd={onCompositionEnd}
+          onBlur={onSearchBlur}
           onPressEnter={onPressEnter}
         />
         {/* 角标是已设的配置项数，为 0 时 antd 不显示 */}
