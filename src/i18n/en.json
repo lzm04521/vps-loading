@@ -87,7 +87,7 @@
   },
   "products": {
     "title": "Inventory",
-    "searchPlaceholder": "Search plan / vendor / route / promo code",
+    "searchPlaceholder": "Search vendor, plan, region, route (CN2GIA / 9929 / Softbank) or promo code…",
     "vendor": "Vendor",
     "allVendors": "All (ALL)",
     "searchVendors": "Search vendors",
@@ -119,7 +119,73 @@
     "route": "Route",
     "buy": "Buy",
     "review": "Review",
-    "noResults": "No matching plans"
+    "noResults": "No matching plans",
+    "scene": {
+      "inStock": "In stock only",
+      "outStock": "Sold out only",
+      "chinaOpt": "Optimized for all three carriers",
+      "apac": "Low-latency Asia-Pacific",
+      "euUs": "Europe & America routes",
+      "ispHome": "ISP / home broadband",
+      "hasPromo": "Has promo code",
+      "hasReview": "Has review"
+    },
+    "routes": {
+      "direct": "Direct-optimized",
+      "mobile": "Mobile-optimized",
+      "international": "International"
+    },
+    "regions": {
+      "HK": "Hong Kong",
+      "US": "United States",
+      "JP": "Japan",
+      "SG": "Singapore",
+      "DE": "Germany",
+      "GB": "United Kingdom",
+      "NL": "Netherlands",
+      "CA": "Canada",
+      "TW": "Taiwan",
+      "MY": "Malaysia",
+      "KR": "South Korea",
+      "FI": "Finland",
+      "TR": "Turkey",
+      "FR": "France",
+      "CH": "Switzerland",
+      "AU": "Australia",
+      "BR": "Brazil",
+      "PL": "Poland",
+      "ID": "Indonesia",
+      "RO": "Romania",
+      "MO": "Macao",
+      "TOY": "Toy LXC",
+      "BLIND": "Mystery box",
+      "EVENT": "Events",
+      "MULTI": "Multi-node",
+      "OTHER": "Other"
+    },
+    "filter": {
+      "sceneLabel": "Scenes",
+      "allRoutes": "All routes",
+      "moreRegions": "+{{count}} more regions",
+      "fewerRegions": "Fewer regions",
+      "configBudget": "Spec & budget",
+      "reset": "Reset filters",
+      "collapse": "Collapse filters",
+      "expand": "Expand filters",
+      "unlimited": "Any",
+      "cpu": "CPU at least",
+      "ram": "RAM at least",
+      "disk": "Disk at least",
+      "bandwidth": "Bandwidth at least",
+      "traffic": "Traffic at least",
+      "budget": "Monthly budget (CNY)",
+      "coresAtLeast": "{{n}} cores+",
+      "mbAtLeast": "{{n}} MB+",
+      "gbAtLeast": "{{n}} GB+",
+      "tbAtLeast": "{{n}} TB+",
+      "mbpsAtLeast": "{{n}} Mbps+",
+      "budgetAtMost": "≤ ¥{{n}} /mo"
+    }
   },
   "restock": {
     "localTitle": "Local events",
@@ -278,6 +344,7 @@
     "LEGACY_DB_CONFLICT": "{{detail}}",
     "LEGACY_DB_IMPORT_FAILED": "Failed to import legacy database: {{detail}}",
     "ALERT_NOT_FOUND": "Alert record not found",
-    "CHANNEL_INVALID": "Unknown notification channel: {{detail}}"
+    "CHANNEL_INVALID": "Unknown notification channel: {{detail}}",
+    "QUERY_INVALID": "Invalid filter: {{detail}}"
   }
 }

@@ -87,7 +87,7 @@
   },
   "products": {
     "title": "库存",
-    "searchPlaceholder": "搜索套餐 / 商家 / 线路 / 优惠码",
+    "searchPlaceholder": "搜索商家、套餐、地区、线路 (CN2GIA / 9929 / Softbank) 或优惠码…",
     "vendor": "商家",
     "allVendors": "全部 (ALL)",
     "searchVendors": "搜索商家",
@@ -119,7 +119,73 @@
     "route": "线路",
     "buy": "购买",
     "review": "评测",
-    "noResults": "没有符合条件的套餐"
+    "noResults": "没有符合条件的套餐",
+    "scene": {
+      "inStock": "仅看有货",
+      "outStock": "只看售罄",
+      "chinaOpt": "三网优化",
+      "apac": "亚太低延迟",
+      "euUs": "欧美线路",
+      "ispHome": "ISP / 家宽",
+      "hasPromo": "含优惠码",
+      "hasReview": "有测评报告"
+    },
+    "routes": {
+      "direct": "直连优化",
+      "mobile": "移动优化",
+      "international": "国际线路"
+    },
+    "regions": {
+      "HK": "香港",
+      "US": "美国",
+      "JP": "日本",
+      "SG": "新加坡",
+      "DE": "德国",
+      "GB": "英国",
+      "NL": "荷兰",
+      "CA": "加拿大",
+      "TW": "台湾",
+      "MY": "马来西亚",
+      "KR": "韩国",
+      "FI": "芬兰",
+      "TR": "土耳其",
+      "FR": "法国",
+      "CH": "瑞士",
+      "AU": "澳大利亚",
+      "BR": "巴西",
+      "PL": "波兰",
+      "ID": "印度尼西亚",
+      "RO": "罗马尼亚",
+      "MO": "澳门",
+      "TOY": "玩具LXC",
+      "BLIND": "盲盒专区",
+      "EVENT": "活动专区",
+      "MULTI": "多节点",
+      "OTHER": "其他"
+    },
+    "filter": {
+      "sceneLabel": "场景",
+      "allRoutes": "全部线路",
+      "moreRegions": "+{{count}} 更多地区",
+      "fewerRegions": "收起地区",
+      "configBudget": "配置与预算",
+      "reset": "重置筛选",
+      "collapse": "收起筛选",
+      "expand": "展开筛选",
+      "unlimited": "不限",
+      "cpu": "CPU 至少",
+      "ram": "内存 至少",
+      "disk": "存储 至少",
+      "bandwidth": "带宽 至少",
+      "traffic": "月流量 至少",
+      "budget": "月均预算（折合 ¥）",
+      "coresAtLeast": "{{n}} 核+",
+      "mbAtLeast": "{{n}} MB+",
+      "gbAtLeast": "{{n}} GB+",
+      "tbAtLeast": "{{n}} TB+",
+      "mbpsAtLeast": "{{n}} Mbps+",
+      "budgetAtMost": "≤ ¥{{n}} /月"
+    }
   },
   "restock": {
     "localTitle": "本地事件",
@@ -278,6 +344,7 @@
     "LEGACY_DB_CONFLICT": "{{detail}}",
     "LEGACY_DB_IMPORT_FAILED": "导入旧数据库失败：{{detail}}",
     "ALERT_NOT_FOUND": "告警记录不存在",
-    "CHANNEL_INVALID": "未知通知通道：{{detail}}"
+    "CHANNEL_INVALID": "未知通知通道：{{detail}}",
+    "QUERY_INVALID": "筛选参数不合法：{{detail}}"
   }
 }

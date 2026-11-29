@@ -61,6 +61,7 @@ export interface ProductQuery {
   status: string;
   /** 供应商多选；null 或空数组 = 不过滤 */
   vendors: string[] | null;
+  /** 地区分组代码（如 US、HK、MULTI） */
   region: string | null;
   q: string | null;
   minPrice: number | null;
@@ -69,6 +70,22 @@ export interface ProductQuery {
   sort: string;
   limit: number;
   offset: number;
+  /** 场景白名单，全部要满足 */
+  scenes: string[];
+  /** 线路标签，取值见 ROUTE_TAGS */
+  route: string | null;
+  /** 核 */
+  minCpu: number | null;
+  /** GB */
+  minRamGb: number | null;
+  /** GB */
+  minDiskGb: number | null;
+  /** Mbps */
+  minBandwidthMbps: number | null;
+  /** GB */
+  minTrafficGb: number | null;
+  /** 月均人民币上限 */
+  maxMonthlyCny: number | null;
 }
 
 
@@ -118,6 +135,30 @@ export interface RegionStat {
   regionCn: string;
   total: number;
   ok: number;
+}
+
+/** 线路标签，顺序即展示顺序；镜像 Rust 的 RouteTag */
+export const ROUTE_TAGS = [
+  "CN2GIA", "CTGGIA", "9929", "CMIN2", "10099", "4837", "CMI", "CN2", "CN2GT",
+  "Softbank", "IIJ", "直连优化", "移动优化", "国际线路",
+] as const;
+
+export interface RegionChip {
+  code: string;
+  count: number;
+}
+
+export interface RouteChip {
+  tag: string;
+  count: number;
+}
+
+/** 库存页筛选面板的联动计数；后端按其余筛选条件分别统计地区、线路两组 */
+export interface FilterStats {
+  regionTotal: number;
+  regions: RegionChip[];
+  routeTotal: number;
+  routes: RouteChip[];
 }
 
 export interface EventView {
