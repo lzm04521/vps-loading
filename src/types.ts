@@ -131,12 +131,6 @@ export interface VendorStat {
   ok: number;
 }
 
-export interface RegionStat {
-  regionCn: string;
-  total: number;
-  ok: number;
-}
-
 /** 线路标签，顺序即展示顺序；镜像 Rust 的 RouteTag */
 export const ROUTE_TAGS = [
   "CN2GIA", "CTGGIA", "9929", "CMIN2", "10099", "4837", "CMI", "CN2", "CN2GT",

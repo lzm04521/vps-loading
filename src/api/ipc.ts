@@ -6,13 +6,13 @@ import type {
   ConfigInput,
   ConfigView,
   EventView,
+  FilterStats,
   HistoryView,
   LegacyImportReport,
   NotifyTestResult,
   PollView,
   ProductPage,
   ProductQuery,
-  RegionStat,
   Rule,
   RuleInput,
   StatusEvent,
@@ -67,7 +67,8 @@ export const productsList = (query: Partial<ProductQuery>) =>
 
 export const vendorsList = () => unwrap(invoke<VendorStat[]>("vendors_list"));
 
-export const regionsList = () => unwrap(invoke<RegionStat[]>("regions_list"));
+export const filterStats = (query: Partial<ProductQuery>) =>
+  unwrap(invoke<FilterStats>("filter_stats", { query }));
 
 export const watchToggle = (productId: number) =>
   unwrap(invoke<boolean>("watch_toggle", { productId }));

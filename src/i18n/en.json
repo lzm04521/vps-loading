@@ -95,11 +95,6 @@
     "collapseSidebar": "Collapse",
     "expandSidebar": "Expand",
     "region": "Region",
-    "allRegions": "All regions",
-    "maxPrice": "Max price (USD)",
-    "statusAll": "All",
-    "statusIn": "In stock",
-    "statusOut": "Sold out",
     "watchOnly": "Watched only",
     "sort": "Sort",
     "sorts": {

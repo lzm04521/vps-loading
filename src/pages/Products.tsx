@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
-import { App, Card, Checkbox, Input, InputNumber, Pagination, Segmented, Select, Space } from "antd";
+import { App, Card, Pagination, Select, Space } from "antd";
 import { useTranslation } from "react-i18next";
-import type { ProductPage, RegionStat, VendorStat } from "../types";
-import { productsList, regionsList, vendorsList } from "../api/ipc";
+import type { FilterStats, ProductPage, ProductQuery, VendorStat } from "../types";
+import { filterStats, productsList, vendorsList } from "../api/ipc";
 import { ipcErrorMessage } from "../i18n/errors";
+import { DEFAULT_FILTERS, FilterPanel, type Filters } from "../components/FilterPanel";
 import { ProductCard } from "../components/ProductCard";
 import { VendorFilter } from "../components/VendorFilter";
 
@@ -15,30 +16,45 @@ export default function Products() {
   const { message } = App.useApp();
   const [page, setPage] = useState<ProductPage>({ total: 0, items: [] });
   const [vendors, setVendors] = useState<VendorStat[]>([]);
-  const [regions, setRegions] = useState<RegionStat[]>([]);
   const [loading, setLoading] = useState(false);
 
-  const [q, setQ] = useState("");
-  const [status, setStatus] = useState("all");
+  const [filters, setFilters] = useState<Filters>(DEFAULT_FILTERS);
+  // 筛选标签上的联动计数；未加载到或加载失败时为 null，标签不带数字
+  const [stats, setStats] = useState<FilterStats | null>(null);
   const [vendor, setVendor] = useState<string[]>([]);
-  const [region, setRegion] = useState<string | undefined>();
-  const [maxPrice, setMaxPrice] = useState<number | null>(null);
-  const [watchOnly, setWatchOnly] = useState(false);
   const [sort, setSort] = useState("default");
   const [current, setCurrent] = useState(1);
   const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
 
   const reload = useCallback(async () => {
     setLoading(true);
+    // 筛选条件；商家在侧栏单独选，所以在这里并入
+    const filterQuery: Partial<ProductQuery> = {
+      status: filters.status,
+      vendors: vendor.length ? vendor : null,
+      region: filters.region,
+      q: filters.q.trim() || null,
+      // 最低价、最高价是后端保留的字段，页面已没有对应控件，固定传 null
+      minPrice: null,
+      maxPrice: null,
+      watch: filters.watch,
+      scenes: filters.scenes,
+      route: filters.route,
+      minCpu: filters.minCpu,
+      minRamGb: filters.minRamGb,
+      minDiskGb: filters.minDiskGb,
+      minBandwidthMbps: filters.minBandwidthMbps,
+      minTrafficGb: filters.minTrafficGb,
+      maxMonthlyCny: filters.maxMonthlyCny,
+    };
+    // 联动计数另起一个 Promise，不进下面列表的 try：它失败不影响主列表，只把计数清掉并提示
+    void filterStats(filterQuery).then(setStats, (e) => {
+      setStats(null);
+      message.error(ipcErrorMessage(e, t));
+    });
     try {
       const result = await productsList({
-        status,
-        vendors: vendor.length ? vendor : null,
-        region: region ?? null,
-        q: q.trim() || null,
-        minPrice: null,
-        maxPrice,
-        watch: watchOnly,
+        ...filterQuery,
         sort,
         limit: pageSize,
         offset: (current - 1) * pageSize,
@@ -49,108 +65,55 @@ export default function Products() {
     } finally {
       setLoading(false);
     }
-  }, [status, vendor, region, q, maxPrice, watchOnly, sort, current, pageSize, message, t]);
+  }, [filters, vendor, sort, current, pageSize, message, t]);
 
   useEffect(() => {
     void reload();
   }, [reload]);
 
   useEffect(() => {
-    // 两份筛选项各自加载：一份失败不影响另一份；失败要提示，不能悄悄当成没有筛选项
-    const load = async <T,>(request: () => Promise<T>, apply: (value: T) => void) => {
-      try {
-        apply(await request());
-      } catch (e) {
-        message.error(ipcErrorMessage(e, t));
-      }
-    };
-    void load(vendorsList, setVendors);
-    void load(regionsList, setRegions);
+    // 商家列表加载失败要提示，不能悄悄当成没有商家
+    void vendorsList().then(setVendors, (e) => message.error(ipcErrorMessage(e, t)));
   }, [message, t]);
 
   const resetPage = () => setCurrent(1);
 
+  /** 筛选面板上改了条件：合并进筛选状态并回到第 1 页 */
+  const patch = (next: Partial<Filters>) => {
+    setFilters((f) => ({ ...f, ...next }));
+    resetPage();
+  };
+
+  /** 「重置筛选」：面板条件回到默认，侧栏已选商家一并清掉；排序和每页条数不动 */
+  const resetFilters = () => {
+    setFilters(DEFAULT_FILTERS);
+    setVendor([]);
+    resetPage();
+  };
+
   const content = (
     <Space direction="vertical" size={12} style={{ flex: 1, minWidth: 0 }}>
-      <Card size="small">
-        <Space size={8} wrap>
-          <Input.Search
-            placeholder={t("products.searchPlaceholder")}
-            allowClear
-            style={{ width: 280 }}
-            onSearch={(v) => {
-              setQ(v);
-              resetPage();
-            }}
-          />
-          <Select
-            style={{ width: 150 }}
-            placeholder={t("products.region")}
-            allowClear
-            value={region}
-            onChange={(v) => {
-              setRegion(v);
-              resetPage();
-            }}
-            options={[
-              { value: "", label: t("products.allRegions") },
-              ...regions.map((r) => ({
-                value: r.regionCn,
-                label: `${r.regionCn} (${r.ok}/${r.total})`,
-              })),
-            ]}
-          />
-          <InputNumber
-            placeholder={t("products.maxPrice")}
-            min={0}
-            step={0.01}
-            value={maxPrice ?? undefined}
-            onChange={(v) => {
-              setMaxPrice(v ?? null);
-              resetPage();
-            }}
-          />
-          <Segmented
-            value={status}
-            onChange={(v) => {
-              setStatus(v as string);
-              resetPage();
-            }}
-            options={[
-              { value: "all", label: t("products.statusAll") },
-              { value: "in", label: t("products.statusIn") },
-              { value: "out", label: t("products.statusOut") },
-            ]}
-          />
-          <Checkbox
-            checked={watchOnly}
-            onChange={(e) => {
-              setWatchOnly(e.target.checked);
-              resetPage();
-            }}
-          >
-            {t("products.watchOnly")}
-          </Checkbox>
-          <Select
-            style={{ width: 170 }}
-            value={sort}
-            onChange={(v) => {
-              setSort(v);
-              resetPage();
-            }}
-            options={Object.entries({
-              default: t("products.sorts.default"),
-              price_asc: t("products.sorts.price_asc"),
-              price_desc: t("products.sorts.price_desc"),
-              change: t("products.sorts.change"),
-              name: t("products.sorts.name"),
-              vendor: t("products.sorts.vendor"),
-            }).map(([value, label]) => ({ value, label }))}
-          />
-        </Space>
-      </Card>
+      <FilterPanel value={filters} stats={stats} onChange={patch} onReset={resetFilters} />
 
-      <div>{t("products.resultCount", { total: page.total })}</div>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+        <span>{t("products.resultCount", { total: page.total })}</span>
+        <Select
+          style={{ width: 170 }}
+          value={sort}
+          onChange={(v) => {
+            setSort(v);
+            resetPage();
+          }}
+          options={Object.entries({
+            default: t("products.sorts.default"),
+            price_asc: t("products.sorts.price_asc"),
+            price_desc: t("products.sorts.price_desc"),
+            change: t("products.sorts.change"),
+            name: t("products.sorts.name"),
+            vendor: t("products.sorts.vendor"),
+          }).map(([value, label]) => ({ value, label }))}
+        />
+      </div>
 
       {page.items.length === 0 && !loading ? (
         <Card size="small">{t("products.noResults")}</Card>

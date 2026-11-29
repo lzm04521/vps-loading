@@ -9,7 +9,7 @@ use crate::config::ConfigStore;
 use crate::logging::LogReloadHandle;
 use crate::model::{
     AppConfig, AppSettings, Channel, CollectResult, ConfigInput, ConfigView, EventType, FilterStats,
-    LegacyImportReport, NotifyTestResult, PollView, ProductPage, ProductQuery, RegionStat, RouteTag,
+    LegacyImportReport, NotifyTestResult, PollView, ProductPage, ProductQuery, RouteTag,
     Rule, RuleInput, Scene, StatusEvent, SummaryView, VendorStat, EventView, AlertView, HistoryView,
 };
 use crate::monitor::alerts;
@@ -107,11 +107,6 @@ pub fn filter_stats(state: State<'_, AppState>, query: ProductQuery) -> Result<F
 #[tauri::command]
 pub fn vendors_list(state: State<'_, AppState>) -> Result<Vec<VendorStat>, String> {
     state.db.list_vendors().map_err(db_err)
-}
-
-#[tauri::command]
-pub fn regions_list(state: State<'_, AppState>) -> Result<Vec<RegionStat>, String> {
-    state.db.list_regions().map_err(db_err)
 }
 
 #[tauri::command]

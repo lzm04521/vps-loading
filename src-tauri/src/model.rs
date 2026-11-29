@@ -412,14 +412,6 @@ pub struct VendorStat {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RegionStat {
-    pub region_cn: String,
-    pub total: i64,
-    pub ok: i64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct FilterStats {
     pub region_total: i64,
     pub regions: Vec<RegionChip>,

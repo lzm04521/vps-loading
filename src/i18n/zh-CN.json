@@ -95,11 +95,6 @@
     "collapseSidebar": "收起",
     "expandSidebar": "展开",
     "region": "地区",
-    "allRegions": "全部地区",
-    "maxPrice": "最高价（USD）",
-    "statusAll": "全部",
-    "statusIn": "有货",
-    "statusOut": "售罄",
     "watchOnly": "只看关注",
     "sort": "排序",
     "sorts": {

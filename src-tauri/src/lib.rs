@@ -131,7 +131,6 @@ pub fn run() {
             commands::products_list,
             commands::filter_stats,
             commands::vendors_list,
-            commands::regions_list,
             commands::watch_toggle,
             commands::events_list,
             commands::source_history_list,

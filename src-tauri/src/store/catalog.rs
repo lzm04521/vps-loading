@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use rusqlite::{params, Connection};
 
 use crate::model::{
-    Counts, FilterStats, ProductPage, ProductQuery, ProductView, RegionChip, RegionStat, RouteChip,
+    Counts, FilterStats, ProductPage, ProductQuery, ProductView, RegionChip, RouteChip,
     RouteTag, Scene, VendorStat,
 };
 use crate::monitor::normalize::ProductDraft;
@@ -538,26 +538,6 @@ impl Database {
             rows.collect()
         })
     }
-
-    pub fn list_regions(&self) -> rusqlite::Result<Vec<RegionStat>> {
-        self.with_conn(|c| {
-            let mut stmt = c.prepare(
-                "SELECT region_cn, COUNT(*) AS total, COALESCE(SUM(status = 1), 0) AS ok
-                 FROM products
-                 WHERE active = 1 AND region_cn <> ''
-                 GROUP BY region_cn
-                 ORDER BY total DESC",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok(RegionStat {
-                    region_cn: row.get(0)?,
-                    total: row.get(1)?,
-                    ok: row.get(2)?,
-                })
-            })?;
-            rows.collect()
-        })
-    }
 }
 
 /// 组装 WHERE 条件与参数（count 与列表两查共用）
@@ -718,11 +698,6 @@ mod tests {
         let vendors = db.list_vendors().unwrap();
         assert_eq!(vendors.len(), 2);
         assert_eq!(vendors[0].total, 2);
-
-        let regions = db.list_regions().unwrap();
-        assert_eq!(regions.len(), 1);
-        assert_eq!(regions[0].region_cn, "日本东京");
-        assert_eq!(regions[0].total, 3);
     }
 
     #[test]
