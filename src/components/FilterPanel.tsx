@@ -360,7 +360,8 @@ export function FilterPanel({
     value.region !== null && !head.some((r) => r.code === value.region)
       ? [...head, regions.find((r) => r.code === value.region) ?? { code: value.region, count: 0 }]
       : head;
-  // 「更多地区」的数量按真正收起的算：收起时补在末尾的已选分组已经显示出来了，不能再算进「更多」里
+  // 「更多地区」的数量按真正收起的算：收起时补在末尾的已选分组已经显示出来了，不能再算进「更多」里。
+  // 收起时算出来是 0（被收起的恰好只有已选中的那个）就不显示这个按钮；展开后照旧显示「收起地区」
   const hiddenRegionCount = regions.length - shownRegions.length;
   // 已选中的标签再点不回调；没选地区时点「全部」也不回调，免得白查一次
   const selectRegion = (code: string) => {
@@ -455,7 +456,7 @@ export function FilterPanel({
                 {t(`products.regions.${r.code}`, { defaultValue: r.code })}
               </Chip>
             ))}
-            {regions.length > COLLAPSED_REGION_COUNT && (
+            {regions.length > COLLAPSED_REGION_COUNT && (regionsExpanded || hiddenRegionCount > 0) && (
               <Chip onClick={() => setRegionsExpanded((expanded) => !expanded)}>
                 {regionsExpanded
                   ? t("products.filter.fewerRegions")

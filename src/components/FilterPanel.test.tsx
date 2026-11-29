@@ -47,9 +47,12 @@ describe("FilterPanel", () => {
   it("点场景标签回传新的筛选状态，再点一次取消", async () => {
     const user = userEvent.setup();
     const { onChange, select } = renderPanel();
+    // 选中与否靠 aria-pressed 暴露给读屏软件：未选 false，选中 true
+    expect(chip(/^三网优化$/)).toHaveAttribute("aria-pressed", "false");
     await user.click(chip(/^三网优化$/));
     expect(onChange).toHaveBeenLastCalledWith({ ...DEFAULT_FILTERS, scenes: ["china_opt"] });
     select({ ...DEFAULT_FILTERS, scenes: ["china_opt"] });
+    expect(chip(/^三网优化$/)).toHaveAttribute("aria-pressed", "true");
     await user.click(chip(/^三网优化$/));
     expect(onChange).toHaveBeenLastCalledWith({ ...DEFAULT_FILTERS, scenes: [] });
   });
@@ -93,6 +96,8 @@ describe("FilterPanel", () => {
     // 收起状态下选中了排在后面的分组：也要显示
     renderPanel({ ...DEFAULT_FILTERS, region: "FI" });
     expect(chip(/芬兰[ ]*89$/)).toBeInTheDocument();
+    // 被收起的只有已选中的这一个，它已经补在末尾显示：没有可展开的分组，不显示「更多地区」
+    expect(screen.queryByRole("button", { name: /更多地区/ })).toBeNull();
   });
 
   it("已选地区数量为 0 时仍显示该分组", () => {
