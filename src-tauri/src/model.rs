@@ -116,8 +116,9 @@ impl Scene {
 }
 
 /// 库存页线路标签；`as_str` 即展示文案，匹配规则在 `store::derive::route_matches`。
-/// 跨 IPC 和落库的值一律用 `as_str()` 返回的字符串（如 `CN2GIA`、`直连优化`），枚举本身不参与序列化。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// 跨 IPC 和落库一律用 `as_str()` 返回的字符串（如 `CN2GIA`、`直连优化`），枚举本身不序列化：
+/// 所以不派生 `Serialize` / `Deserialize`，误把枚举直接放进出参或入参会编译不过。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RouteTag {
     Cn2Gia,
     CtgGia,

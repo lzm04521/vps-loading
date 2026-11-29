@@ -24,6 +24,8 @@ pub struct SpecNumbers {
 
 /// 从 `spec_json` 取 CPU 核数、内存 GB、存储 GB、带宽 Mbps、流量 GB。
 /// 不是 JSON 对象时当空对象，各项为 0。
+/// 一个槽位有多个键时取存库键序里靠前的那个：采集端存库时键已按键名排序，和上游按文档顺序取第一个不同；
+/// 2026-11-30 只读核对，906 个在售商品里没有这样的行。
 pub fn spec_numbers(spec_json: &str) -> SpecNumbers {
     // 各槽位取第一个命中的键，后面的键不再生效
     let mut cpu = None;
@@ -926,7 +928,7 @@ mod tests {
         let carriers = |ct: &str, cu: &str, cm: &str| {
             Carriers { ct: ct.into(), cu: cu.into(), cm: cm.into() }
         };
-        let cases: [(&str, Route); 21] = [
+        let cases: [(&str, Route); 25] = [
             ("", Empty),
             ("电信/联通CN2GIA，移动CMIN2", carriers("CN2GIA", "CN2GIA", "CMIN2")),
             ("电信 CN2 GIA / 联通 9929 / 移动 CMIN2", carriers("CN2 GIA", "9929", "CMIN2")),
@@ -948,6 +950,10 @@ mod tests {
             ("家宽+双isp", Single("双isp".into())),                          // 见第 4 条
             ("+++", Empty),                                                   // 只有分隔符 → 无线路
             ("联通AS9929", carriers("", "9929", "")),                         // 见第 2 条
+            ("9929优化", carriers("9929", "9929", "9929")),                   // 边界只认 ASCII 字母和数字：记号右侧紧贴汉字也算独立记号，对应表规则认出 9929，三网都是它
+            ("优化CMIN2", carriers("CMIN2", "CMIN2", "CMIN2")),               // 记号左侧紧贴汉字同理：对应表规则认出 CMIN2，三网都是它
+            ("X9929", Single("X9929".into())),                                // 记号紧贴 ASCII 字母就不算独立记号：对应表规则认不出 9929，整行按单线路处理
+            ("三网CMIN2X", carriers("CMIN2", "CMIN2", "CMIN2")),              // 「三网」规则只锚定开头、记号右侧不要求边界：从 CMIN2X 里取出 CMIN2，三网都是它
         ];
         for (text, expected) in cases {
             assert_eq!(parse_route(text).route, expected, "{text}");
@@ -1035,6 +1041,7 @@ mod tests {
         assert!(!isp("", "", "", "CN2GIA+9929+CMIN2", "{}"));
         assert!(!isp("", "洛杉矶4837", "圣何塞4837", "", r#"{"💻 CPU":"1核"}"#));
         assert!(!isp("", "", "", "", r#"{"💻 CPU":"1核","IP":"住宅IP"}"#)); // IP 槽位不进 ISP / 家宽 的文本（上游把 IP 归核心槽位）
+        assert!(isp("", "", "", "", r#"{"📝 备注":"原生HKT"}"#)); // HKT 是独立记号关键词：边界只认 ASCII 字母和数字，前一个字符是汉字也算独立记号
     }
 
     #[test]
