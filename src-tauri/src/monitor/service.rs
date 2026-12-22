@@ -12,6 +12,31 @@ use crate::monitor::engine::{self, CollectCtx};
 /// 轮询间隔下限（秒），与旧版 run_loop 的 max(60, interval) 一致
 const MIN_INTERVAL_SECONDS: u64 = 60;
 
+/// 上一轮失败后，下一轮采集前先等这么久；连续失败逐次翻倍，直到回到正常轮询间隔。
+/// 上游截断、瞬时抖动这类失败下一轮就能自愈，不必干等整个间隔；
+/// 逐次拉长则避免上游长时间不可用时被密集请求。
+const RETRY_BASE_SECS: u64 = 30;
+
+/// 连续失败 `fail_streak` 次（从 1 起）之后，下一轮采集前等多少秒
+fn delay_after_failure(fail_streak: u32, interval: u64) -> u64 {
+    let factor = 1u64 << fail_streak.saturating_sub(1).min(u32::BITS - 1);
+    RETRY_BASE_SECS.saturating_mul(factor).min(interval)
+}
+
+/// 一轮结束后到下一轮采集前等多少秒，同时更新连续失败计数。
+/// 被跳过（已有采集在跑）不算成败：计数不变，也不缩短等待。
+fn next_delay(fail_streak: &mut u32, result: &CollectResult, interval: u64) -> u64 {
+    if result.skipped {
+        return interval;
+    }
+    if result.ok {
+        *fail_streak = 0;
+        return interval;
+    }
+    *fail_streak = fail_streak.saturating_add(1);
+    delay_after_failure(*fail_streak, interval)
+}
+
 pub struct MonitorService {
     ctx: Arc<CollectCtx>,
     busy: AtomicBool,
@@ -65,12 +90,14 @@ impl MonitorService {
         });
     }
 
-    /// 常驻轮询：先立即采一次，再按间隔循环（由 lib.rs spawn）
+    /// 常驻轮询：先立即采一次，再按间隔循环（由 lib.rs spawn）。
+    /// 上一轮失败时下一轮提前重试（见 RETRY_BASE_SECS），连续失败逐次拉长回正常间隔。
     pub async fn run(self: Arc<Self>) {
+        let mut fail_streak: u32 = 0;
         loop {
-            self.collect(false).await;
-            let interval = self.interval_seconds();
-            tokio::time::sleep(Duration::from_secs(interval)).await;
+            let result = self.collect(false).await;
+            let delay = next_delay(&mut fail_streak, &result, self.interval_seconds());
+            tokio::time::sleep(Duration::from_secs(delay)).await;
         }
     }
 
@@ -241,6 +268,48 @@ mod tests {
         assert_eq!(service.interval_seconds(), 60); // 下限 60
         service.set_interval_seconds(300);
         assert_eq!(service.interval_seconds(), 300);
+    }
+
+    #[test]
+    fn retry_delay_backs_off_to_interval() {
+        // 30 → 60 → 120 → 回到正常间隔后不再变
+        assert_eq!(delay_after_failure(1, 180), 30);
+        assert_eq!(delay_after_failure(2, 180), 60);
+        assert_eq!(delay_after_failure(3, 180), 120);
+        assert_eq!(delay_after_failure(4, 180), 180);
+        // 正常间隔比首次重试还短时，不超过正常间隔
+        assert_eq!(delay_after_failure(1, 60), 30);
+        assert_eq!(delay_after_failure(2, 60), 60);
+        // 连续失败次数再大也不溢出
+        assert_eq!(delay_after_failure(u32::MAX, 180), 180);
+        // 计数为 0 时也不该出错
+        assert_eq!(delay_after_failure(0, 180), 30);
+    }
+
+    /// 轮询循环里的计数规则：失败加一并缩短等待，被跳过不算成败，成功清零
+    #[test]
+    fn next_delay_tracks_failure_streak() {
+        let failed = CollectResult::default();
+        let skipped = CollectResult {
+            skipped: true,
+            ..Default::default()
+        };
+        let succeeded = CollectResult {
+            ok: true,
+            ..Default::default()
+        };
+
+        let mut streak = 0;
+        // 首次失败 30 秒，再失败 60 秒
+        assert_eq!(next_delay(&mut streak, &failed, 180), 30);
+        assert_eq!(next_delay(&mut streak, &failed, 180), 60);
+        // 被跳过：等正常间隔，且不改变计数——下一次失败仍按第 3 次算（120 秒），第 4 次才回到 180
+        assert_eq!(next_delay(&mut streak, &skipped, 180), 180);
+        assert_eq!(next_delay(&mut streak, &failed, 180), 120);
+        assert_eq!(next_delay(&mut streak, &failed, 180), 180);
+        // 成功后清零
+        assert_eq!(next_delay(&mut streak, &succeeded, 180), 180);
+        assert_eq!(next_delay(&mut streak, &failed, 180), 30);
     }
 
     // Counts 字段被 summary 使用，避免未使用告警的编译期引用
