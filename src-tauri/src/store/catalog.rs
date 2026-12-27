@@ -15,6 +15,9 @@ use crate::store::derive::{
     DeriveInput, Derived, REGION_CODES, derive, route_matches, scene_matches,
 };
 
+/// 商品身份：(商家键, 系列键, 商品名)
+pub type ProductKey = (String, String, String);
+
 /// products_map 的精简行（采集 diff 用）
 #[derive(Debug, Clone)]
 pub struct ProductKeyRow {
@@ -24,10 +27,13 @@ pub struct ProductKeyRow {
     pub name: String,
     pub status: i64,
     pub price_usd: Option<f64>,
+    /// 同名商品沿用库中记录时用来对上号
+    pub region: String,
+    pub buy_url: String,
 }
 
 impl ProductKeyRow {
-    pub fn key(&self) -> (String, String, String) {
+    pub fn key(&self) -> ProductKey {
         (self.vendor_key.clone(), self.series_key.clone(), self.name.clone())
     }
 }
@@ -179,9 +185,9 @@ pub fn snapshot_counts(conn: &Connection) -> rusqlite::Result<(i64, i64, i64)> {
 /// 事务内可用的全量产品键值映射（采集 diff 用）
 pub fn products_map_conn(
     conn: &Connection,
-) -> rusqlite::Result<HashMap<(String, String, String), ProductKeyRow>> {
-    let mut stmt =
-        conn.prepare("SELECT id, vendor_key, series_key, name, status, price_usd FROM products")?;
+) -> rusqlite::Result<HashMap<ProductKey, ProductKeyRow>> {
+    let mut stmt = conn
+        .prepare("SELECT id, vendor_key, series_key, name, status, price_usd, region, buy_url FROM products")?;
     let rows = stmt.query_map([], |row| {
         Ok(ProductKeyRow {
             id: row.get(0)?,
@@ -190,6 +196,8 @@ pub fn products_map_conn(
             name: row.get(3)?,
             status: row.get(4)?,
             price_usd: row.get(5)?,
+            region: row.get(6)?,
+            buy_url: row.get(7)?,
         })
     })?;
     let mut map = HashMap::new();

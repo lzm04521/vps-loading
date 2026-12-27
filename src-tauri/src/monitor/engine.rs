@@ -3,6 +3,7 @@
 //! 与旧版 collector.py 行为对齐；6 段重复的"计数→record_poll→meta_set→return"
 //! 收敛为一个 finish_poll 收尾函数。
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -236,8 +237,9 @@ pub async fn run_collect_cycle(ctx: &CollectCtx, force: bool) -> (CollectResult,
         }
     };
 
-    // 5. 空结果 / 数量骤降拒绝（避免误判全部下架）
-    if snapshot.products.is_empty() {
+    // 5. 空结果 / 数量骤降拒绝（避免误判全部下架）。同名商品只算一个身份
+    let groups = group_by_identity(&snapshot.products);
+    if groups.is_empty() {
         return refuse(
             &ctx.db,
             &fetched_at,
@@ -248,7 +250,7 @@ pub async fn run_collect_cycle(ctx: &CollectCtx, force: bool) -> (CollectResult,
         );
     }
     let previous_count = ctx.db.product_count().unwrap_or(0);
-    if previous_count > 0 && (snapshot.products.len() as i64) < previous_count / 2 {
+    if previous_count > 0 && (groups.len() as i64) < previous_count / 2 {
         return refuse(
             &ctx.db,
             &fetched_at,
@@ -257,7 +259,7 @@ pub async fn run_collect_cycle(ctx: &CollectCtx, force: bool) -> (CollectResult,
             &last_modified,
             &format!(
                 "套餐数量异常下降（{previous_count} -> {}），已拒绝本次更新（避免误判全部下架）",
-                snapshot.products.len()
+                groups.len()
             ),
         );
     }
@@ -272,6 +274,7 @@ pub async fn run_collect_cycle(ctx: &CollectCtx, force: bool) -> (CollectResult,
         apply_snapshot(
             tx,
             &snapshot,
+            &groups,
             &fetched_at,
             is_first,
             &mut pending,
@@ -389,11 +392,61 @@ fn refuse(
     )
 }
 
+/// 按身份分组；BTreeMap 让组的顺序与上游无关
+fn group_by_identity(
+    products: &[normalize::ProductDraft],
+) -> BTreeMap<catalog::ProductKey, Vec<&normalize::ProductDraft>> {
+    let mut groups: BTreeMap<catalog::ProductKey, Vec<&normalize::ProductDraft>> = BTreeMap::new();
+    for product in products {
+        let key: catalog::ProductKey = (
+            product.vendor_key.clone(),
+            product.series_key.clone(),
+            product.name.clone(),
+        );
+        groups.entry(key).or_default().push(product);
+    }
+    groups
+}
+
+/// 固定顺序的排序键
+fn sort_key(p: &normalize::ProductDraft) -> (String, String, String) {
+    (p.buy_url.clone(), p.region.clone(), p.price.clone())
+}
+
+/// 同名商品只落库一款。组里唯一 → 它；库里已有这条记录 → 地区和购买链接都相同的那款，
+/// 再退到地区唯一的；其余按固定顺序取第一个，与上游顺序无关
+fn pick_candidate<'a>(
+    cands: &[&'a normalize::ProductDraft],
+    old: Option<&catalog::ProductKeyRow>,
+) -> &'a normalize::ProductDraft {
+    if let [only] = cands {
+        return only;
+    }
+    if let Some(old) = old {
+        let exact: Vec<&normalize::ProductDraft> = cands
+            .iter()
+            .copied()
+            .filter(|p| p.region == old.region && p.buy_url == old.buy_url)
+            .collect();
+        if let [only] = exact[..] {
+            return only;
+        }
+        let same_region: Vec<&normalize::ProductDraft> =
+            cands.iter().copied().filter(|p| p.region == old.region).collect();
+        if let [only] = same_region[..] {
+            return only;
+        }
+    }
+    cands.iter().copied().min_by_key(|p| sort_key(p)).expect("分组后每组至少一款")
+}
+
 /// 事务体：主数据 upsert + 产品 diff 出事件（写入 pending）。
+/// `groups` 是按身份分好的本轮商品，每组只落库一款（见 `pick_candidate`）
 #[allow(clippy::too_many_arguments)]
 fn apply_snapshot(
     tx: &rusqlite::Transaction,
     snapshot: &normalize::Snapshot,
+    groups: &BTreeMap<catalog::ProductKey, Vec<&normalize::ProductDraft>>,
     fetched_at: &str,
     is_first: bool,
     pending: &mut Vec<PendingEvent>,
@@ -407,27 +460,24 @@ fn apply_snapshot(
     }
 
     let existing = catalog::products_map_conn(tx)?;
-    for product in &snapshot.products {
-        let key = (
-            product.vendor_key.clone(),
-            product.series_key.clone(),
-            product.name.clone(),
-        );
-            let Some(old) = existing.get(&key) else {
-                let pid = catalog::insert_product(tx, product, fetched_at)?;
-                *added += 1;
-                if !is_first {
-                    let draft = diff::new_product_event(pid, product.status, product.price_usd);
-                    let eid = events::insert(tx, &draft, fetched_at)?;
-                    pending.push(PendingEvent {
-                        event_id: eid,
-                        product_id: pid,
-                        event_type: draft.event_type,
-                        created_at: fetched_at.to_string(),
-                    });
-                }
-                continue;
-            };
+    for (key, candidates) in groups {
+        // 同名商品只落库一款：延续库里已有的那一条，没有才按固定顺序取
+        let product = pick_candidate(candidates, existing.get(key));
+        let Some(old) = existing.get(key) else {
+            let pid = catalog::insert_product(tx, product, fetched_at)?;
+            *added += 1;
+            if !is_first {
+                let draft = diff::new_product_event(pid, product.status, product.price_usd);
+                let eid = events::insert(tx, &draft, fetched_at)?;
+                pending.push(PendingEvent {
+                    event_id: eid,
+                    product_id: pid,
+                    event_type: draft.event_type,
+                    created_at: fetched_at.to_string(),
+                });
+            }
+            continue;
+        };
 
         let pid = old.id;
         let mut changed = false;
@@ -453,4 +503,244 @@ fn apply_snapshot(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ConfigStore;
+    use crate::model::RequestConfig;
+    use crate::monitor::normalize::test_util::sample_product_draft;
+    use crate::provider::SourceError;
+    use async_trait::async_trait;
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    /// 一步脚本：Some = 200 响应（正文, ETag, Last-Modified）；None = 网络失败
+    type Step = Option<(String, Option<String>, Option<String>)>;
+
+    /// 按脚本依次回应的假数据源，并记下每次请求拿到的版本标记
+    struct ScriptedProvider {
+        steps: Mutex<Vec<Step>>,
+        seen: Mutex<Vec<(Option<String>, Option<String>)>>,
+    }
+
+    impl ScriptedProvider {
+        fn new(steps: Vec<Step>) -> Arc<Self> {
+            Arc::new(Self {
+                steps: Mutex::new(steps),
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl SourceProvider for ScriptedProvider {
+        async fn fetch(
+            &self,
+            _url: &str,
+            _request: &RequestConfig,
+            etag: Option<&str>,
+            last_modified: Option<&str>,
+        ) -> Result<FetchOutcome, SourceError> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((etag.map(str::to_string), last_modified.map(str::to_string)));
+            match self.steps.lock().unwrap().remove(0) {
+                Some((text, etag, last_modified)) => Ok(FetchOutcome::Modified {
+                    text,
+                    etag,
+                    last_modified,
+                }),
+                None => Err(SourceError::Network("模拟网络失败".into())),
+            }
+        }
+
+        fn parse(&self, text: &str) -> Result<serde_json::Value, SourceError> {
+            serde_json::from_str(text).map_err(|e| SourceError::Parse(e.to_string()))
+        }
+    }
+
+    struct NoopSink;
+    impl StatusSink for NoopSink {
+        fn emit(&self, _event: StatusEvent) {}
+    }
+
+    struct NoopNotifier;
+    impl Notifier for NoopNotifier {
+        fn notify(&self, _title: &str, _body: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// 临时目录里的一套采集上下文（缺省配置 + 空库）
+    fn test_ctx(dir: &Path, provider: Arc<dyn SourceProvider>) -> CollectCtx {
+        CollectCtx {
+            config: Arc::new(ConfigStore::load_from(dir.join("config.json")).unwrap()),
+            db: Arc::new(Database::open(&dir.join("monitor.db")).unwrap()),
+            provider,
+            sink: Arc::new(NoopSink),
+            http: reqwest::Client::new(),
+            notifier: Arc::new(NoopNotifier),
+        }
+    }
+
+    /// 一个商家、一个系列下若干商品的旧文件形态数据；每款给（商品名, 地区, 购买链接, 有货）
+    fn payload(products: &[(&str, &str, &str, bool)]) -> String {
+        let items: Vec<serde_json::Value> = products
+            .iter()
+            .map(|(name, region, buy_url, ok)| {
+                serde_json::json!({
+                    "name": name, "region": region, "buy_url": buy_url, "price_usd": 5.0, "status": ok
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "vendors": [{"key": "evoxt", "name": "Evoxt", "series": [
+                {"key": "Standard", "name": "Standard", "products": items}]}],
+            "history": []
+        })
+        .to_string()
+    }
+
+    /// 库里指定商品名的行：(地区, 购买链接, 是否在用, 库存)
+    fn stored_row(db: &Database, name: &str) -> (String, String, i64, i64) {
+        db.with_conn(|c| {
+            c.query_row(
+                "SELECT region, buy_url, active, status FROM products WHERE name = ?1",
+                [name],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+        })
+        .unwrap()
+    }
+
+    fn draft(region: &str, buy_url: &str) -> normalize::ProductDraft {
+        let mut d = sample_product_draft();
+        d.region = region.into();
+        d.buy_url = buy_url.into();
+        d
+    }
+
+    fn stored(region: &str, buy_url: &str) -> catalog::ProductKeyRow {
+        catalog::ProductKeyRow {
+            id: 1,
+            vendor_key: "vultr".into(),
+            series_key: "默认".into(),
+            name: "东京 1C1G".into(),
+            status: 1,
+            price_usd: Some(5.0),
+            region: region.into(),
+            buy_url: buy_url.into(),
+        }
+    }
+
+    /// 组内选取：唯一取它；有库中记录时延续地区与购买链接都相同的那款；
+    /// 购买链接变了但地区唯一仍取它；都对不上或新商品按（购买链接, 地区, 价格）取最小。与输入顺序无关
+    #[test]
+    fn pick_candidate_rules() {
+        let tokyo = draft("东京", "https://b.example/buy");
+        let osaka = draft("大阪", "https://a.example/buy");
+        assert_eq!(pick_candidate(&[&tokyo][..], None).region, "东京");
+        for cands in [[&tokyo, &osaka], [&osaka, &tokyo]] {
+            assert_eq!(pick_candidate(&cands[..], Some(&stored("大阪", "https://a.example/buy"))).region, "大阪");
+            assert_eq!(pick_candidate(&cands[..], Some(&stored("大阪", "https://new.example/buy"))).region, "大阪");
+            assert_eq!(pick_candidate(&cands[..], Some(&stored("名古屋", "https://n.example/buy"))).region, "大阪");
+            assert_eq!(pick_candidate(&cands[..], None).region, "大阪");
+        }
+    }
+
+    /// 同名商品的顺序调换、没被选中的那款变化，都不影响库里的记录；库里那款消失才换
+    #[tokio::test]
+    async fn same_name_product_keeps_stored_row_regardless_of_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = ("VM-1", "东京", "https://a.example/buy", true);
+        let b = ("VM-1", "大阪", "https://b.example/buy", false);
+        let a_sold_out = ("VM-1", "东京", "https://a.example/buy", false);
+        let provider = ScriptedProvider::new(vec![
+            Some((payload(&[a, b]), None, None)),
+            Some((payload(&[b, a]), None, None)),
+            Some((payload(&[b, a_sold_out]), None, None)),
+            Some((payload(&[b]), None, None)),
+        ]);
+        let ctx = test_ctx(dir.path(), provider);
+
+        let (r1, _) = run_collect_cycle(&ctx, false).await;
+        assert_eq!((r1.added, r1.events), (Some(1), Some(0)));
+        assert_eq!(
+            stored_row(&ctx.db, "VM-1"),
+            ("东京".to_string(), "https://a.example/buy".to_string(), 1, 1)
+        );
+
+        let (r2, _) = run_collect_cycle(&ctx, false).await;
+        assert_eq!((r2.changed, r2.events), (false, Some(0)));
+        assert_eq!(
+            stored_row(&ctx.db, "VM-1"),
+            ("东京".to_string(), "https://a.example/buy".to_string(), 1, 1)
+        );
+
+        let (r3, _) = run_collect_cycle(&ctx, false).await;
+        assert_eq!(r3.events, Some(1));
+        assert_eq!(
+            stored_row(&ctx.db, "VM-1"),
+            ("东京".to_string(), "https://a.example/buy".to_string(), 1, 0)
+        );
+
+        let (r4, _) = run_collect_cycle(&ctx, false).await;
+        assert_eq!((r4.added, r4.removed, r4.events), (Some(0), Some(0), Some(0)));
+        assert_eq!(
+            stored_row(&ctx.db, "VM-1"),
+            ("大阪".to_string(), "https://b.example/buy".to_string(), 1, 0)
+        );
+    }
+
+    /// 库中那一条的地区和购买链接都变了：落到固定顺序第一款，身份不变，不算新品也不算下线
+    #[tokio::test]
+    async fn fallback_keeps_identity_when_stored_row_no_longer_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![
+            Some((payload(&[("VM-1", "东京", "https://a.example/buy", true)]), None, None)),
+            Some((payload(&[("VM-1", "大阪", "https://b.example/buy", true)]), None, None)),
+        ]);
+        let ctx = test_ctx(dir.path(), provider);
+        run_collect_cycle(&ctx, false).await;
+
+        let (r2, _) = run_collect_cycle(&ctx, false).await;
+        assert_eq!((r2.added, r2.removed), (Some(0), Some(0)));
+        assert_eq!(ctx.db.product_count().unwrap(), 1);
+        assert_eq!(
+            stored_row(&ctx.db, "VM-1"),
+            ("大阪".to_string(), "https://b.example/buy".to_string(), 1, 1)
+        );
+    }
+
+    /// 数量骤降按身份数算：6 款变 2 个身份要拒绝，哪怕同名商品加起来有 6 款
+    #[tokio::test]
+    async fn count_guard_counts_identities_not_same_name_products() {
+        let dir = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (1..=6).map(|i| format!("P{i}")).collect();
+        let urls: Vec<String> = (1..=6).map(|i| format!("https://x.example/{i}")).collect();
+        let six: Vec<(&str, &str, &str, bool)> = names
+            .iter()
+            .zip(&urls)
+            .map(|(name, url)| (name.as_str(), "东京", url.as_str(), true))
+            .collect();
+        // P1 加上 5 款同名的 VM-1：商品 6 款，身份只有 2 个
+        let mut two_identities: Vec<(&str, &str, &str, bool)> = vec![six[0]];
+        for url in &urls[1..] {
+            two_identities.push(("VM-1", "东京", url.as_str(), true));
+        }
+        let provider = ScriptedProvider::new(vec![
+            Some((payload(&six), None, None)),
+            Some((payload(&two_identities), None, None)),
+        ]);
+        let ctx = test_ctx(dir.path(), provider);
+        run_collect_cycle(&ctx, false).await;
+
+        let (r2, _) = run_collect_cycle(&ctx, false).await;
+        assert!(!r2.ok);
+        assert!(r2.error.unwrap().contains("套餐数量异常下降（6 -> 2）"), "应按身份数拒绝");
+        assert_eq!(ctx.db.counts().unwrap().total, 6);
+    }
 }

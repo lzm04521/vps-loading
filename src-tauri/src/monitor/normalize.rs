@@ -130,11 +130,10 @@ fn beijing_to_utc(time_text: &str) -> Option<String> {
     Some(utc.to_rfc3339_opts(chrono::SecondsFormat::Secs, false))
 }
 
-/// payload JSON → 领域快照。产品按 (vendor_key, series_key, name) 去重（后者覆盖前者）。
+/// payload JSON → 领域快照。同商家、同系列、同商品名的多款商品全部保留
+/// （如 Evoxt Standard 在 15 个地区的 VM-1），留哪一条由采集引擎按库中已有记录决定。
 pub fn normalize(data: &serde_json::Value) -> Snapshot {
     let mut snapshot = Snapshot::default();
-    let mut products: std::collections::HashMap<(String, String, String), ProductDraft> =
-        std::collections::HashMap::new();
 
     let empty = serde_json::Value::Null;
     let vendors = data.get("vendors").unwrap_or(&empty);
@@ -229,7 +228,7 @@ pub fn normalize(data: &serde_json::Value) -> Snapshot {
                     order_text: text(product.get("order").unwrap_or(&empty)),
                     status: status_int(product.get("status").unwrap_or(&empty)),
                 };
-                products.insert((vendor_key.clone(), series_key.clone(), name), item);
+                snapshot.products.push(item);
             }
         }
     }
@@ -260,7 +259,6 @@ pub fn normalize(data: &serde_json::Value) -> Snapshot {
         });
     }
 
-    snapshot.products = products.into_values().collect();
     snapshot
 }
 
@@ -383,6 +381,21 @@ mod tests {
         let h = &snapshot.history[0];
         assert_eq!(h.occurred_at.as_deref(), Some("2026-01-02T02:00:00+00:00"));
         assert_eq!(h.fingerprint.len(), 40);
+    }
+
+    /// 同商家、同系列、同商品名的多款商品全部保留，留哪一条由采集引擎决定
+    #[test]
+    fn normalize_keeps_same_name_products() {
+        let payload = serde_json::json!({
+            "vendors": [{"key": "evoxt", "name": "Evoxt", "series": [
+                {"key": "Standard", "name": "Standard", "products": [
+                    {"name": "VM-1", "region": "纽约"}, {"name": "VM-1", "region": "东京"}]}]}],
+            "history": []
+        });
+        let snapshot = normalize(&payload);
+        assert_eq!(snapshot.products.len(), 2);
+        let regions: Vec<&str> = snapshot.products.iter().map(|p| p.region.as_str()).collect();
+        assert_eq!(regions, ["纽约", "东京"]);
     }
 
     #[test]
