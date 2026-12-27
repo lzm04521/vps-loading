@@ -8,6 +8,7 @@ use std::time::Duration;
 use crate::model::{CollectResult, StatusEvent, utcnow_iso};
 use crate::monitor::alerts;
 use crate::monitor::engine::{self, CollectCtx};
+use crate::store::watchlist;
 
 /// 轮询间隔下限（秒），与旧版 run_loop 的 max(60, interval) 一致
 const MIN_INTERVAL_SECONDS: u64 = 60;
@@ -148,6 +149,7 @@ impl MonitorService {
             )
         };
         self.emit(state, &message);
+        self.notify_watch_notice();
 
         // 告警派发独立任务：不阻塞本次返回与下一次采集
         if !pending.is_empty() {
@@ -164,6 +166,36 @@ impl MonitorService {
         }
 
         result
+    }
+
+    /// 升级后有关注没找回：补一条系统通知，只发一次。
+    /// 发不出去只记日志，名单还在，下一次采集后再试
+    fn notify_watch_notice(&self) {
+        let notice = match self.ctx.db.with_conn(watchlist::read_watch_notice) {
+            Ok(notice) => notice,
+            Err(e) => {
+                tracing::warn!("读取关注提醒名单失败: {e}");
+                return;
+            }
+        };
+        let Some(notice) = notice.filter(|n| !n.items.is_empty()) else {
+            return;
+        };
+        if self.ctx.db.meta_get("watch_notice_notified").ok().flatten().as_deref() == Some("1") {
+            return;
+        }
+        let body = format!(
+            "有 {} 个关注的商品没找回：升级后的数据里没找到它们，请到库存页确认后重新关注",
+            notice.items.len()
+        );
+        match self.ctx.notifier.notify("VPS Monitor", &body) {
+            Ok(()) => {
+                if let Err(e) = self.ctx.db.meta_set("watch_notice_notified", "1") {
+                    tracing::warn!("记录关注提醒已发送失败: {e}");
+                }
+            }
+            Err(e) => tracing::warn!("关注提醒的系统通知发送失败: {e}"),
+        }
     }
 }
 
@@ -310,6 +342,86 @@ mod tests {
         // 成功后清零
         assert_eq!(next_delay(&mut streak, &succeeded, 180), 180);
         assert_eq!(next_delay(&mut streak, &failed, 180), 30);
+    }
+
+    /// 固定返回一份正文的假数据源
+    struct StaticProvider(String);
+
+    #[async_trait]
+    impl crate::provider::SourceProvider for StaticProvider {
+        async fn fetch(
+            &self,
+            _url: &str,
+            _request: &crate::model::RequestConfig,
+            _etag: Option<&str>,
+            _last_modified: Option<&str>,
+        ) -> Result<crate::provider::FetchOutcome, SourceError> {
+            Ok(crate::provider::FetchOutcome::Modified {
+                text: self.0.clone(),
+                etag: None,
+                last_modified: None,
+            })
+        }
+
+        fn parse(&self, text: &str) -> Result<serde_json::Value, SourceError> {
+            serde_json::from_str(text).map_err(|e| SourceError::Parse(e.to_string()))
+        }
+    }
+
+    /// 记下发过的系统通知
+    struct RecordingNotifier(std::sync::Mutex<Vec<(String, String)>>);
+
+    impl crate::monitor::engine::Notifier for RecordingNotifier {
+        fn notify(&self, title: &str, body: &str) -> Result<(), String> {
+            self.0.lock().unwrap().push((title.into(), body.into()));
+            Ok(())
+        }
+    }
+
+    /// 采两轮，返回 (库, 发过的系统通知)。`notice` 是升级后写下的关注名单
+    async fn collect_with_notice(notice: Option<&str>) -> (Arc<crate::store::Database>, Vec<(String, String)>) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Arc::new(ConfigStore::load_from(dir.path().join("config.json")).unwrap());
+        let db = Arc::new(Database::open(&dir.path().join("monitor.db")).unwrap());
+        let notifier = Arc::new(RecordingNotifier(std::sync::Mutex::new(Vec::new())));
+        let text = r#"{"vendors":[{"key":"evoxt","name":"Evoxt","series":[{"key":"Standard","name":"Standard","products":[
+            {"id":"p1","name":"A","region":"东京","buy_url":"https://a.example/buy","price_usd":5.0,"status":true}]}]}],"history":[]}"#;
+        let ctx = Arc::new(CollectCtx {
+            config,
+            db: db.clone(),
+            provider: Arc::new(StaticProvider(text.into())),
+            sink: Arc::new(CapturingSink(std::sync::Mutex::new(Vec::new()))),
+            http: reqwest::Client::new(),
+            notifier: notifier.clone(),
+        });
+        if let Some(notice) = notice {
+            ctx.db.meta_set("watch_notice", notice).unwrap();
+        }
+        let service = MonitorService::new(ctx);
+        service.collect(false).await;
+        service.collect(false).await;
+        let sent = notifier.0.lock().unwrap().clone();
+        (db, sent)
+    }
+
+    /// 升级后有关注没找回：系统通知只发一次（之后的采集不再发）
+    #[tokio::test]
+    async fn system_notification_is_sent_once() {
+        let (db, sent) = collect_with_notice(Some(
+            r#"{"items":[{"vendorName":"云悠","seriesName":"默认","name":"东京 1C1G"}]}"#,
+        ))
+        .await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "VPS Monitor");
+        assert!(sent[0].1.contains("1 个关注"), "{}", sent[0].1);
+        assert_eq!(db.meta_get("watch_notice_notified").unwrap().as_deref(), Some("1"));
+    }
+
+    /// 没有名单就不发
+    #[tokio::test]
+    async fn no_notification_without_notice() {
+        let (_, sent) = collect_with_notice(None).await;
+        assert!(sent.is_empty());
     }
 
     // Counts 字段被 summary 使用，避免未使用告警的编译期引用

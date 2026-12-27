@@ -139,6 +139,7 @@ pub fn run() {
             commands::filter_stats,
             commands::vendors_list,
             commands::watch_toggle,
+            commands::notice_take,
             commands::events_list,
             commands::source_history_list,
             commands::alerts_list,

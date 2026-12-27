@@ -18,6 +18,7 @@ import type {
   StatusEvent,
   SummaryView,
   VendorStat,
+  WatchNotice,
 } from "../types";
 
 // ── 错误结构化 ───────────────────────────────────────────────────────
@@ -121,6 +122,9 @@ export const legacyImport = (dir: string, overwriteDb: boolean) =>
   unwrap(invoke<LegacyImportReport>("legacy_import", { dir, overwriteDb }));
 
 export const appOpenLogDir = () => unwrap(invoke<void>("app_open_log_dir"));
+
+/** 取走"升级后没找回的关注"名单；没有待提醒的内容时得到 null */
+export const noticeTake = () => unwrap(invoke<WatchNotice | null>("notice_take"));
 
 // ── 事件订阅 ─────────────────────────────────────────────────────────
 

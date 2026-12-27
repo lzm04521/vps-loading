@@ -11,6 +11,7 @@ use crate::model::{
     AppConfig, AppSettings, Channel, CollectResult, ConfigInput, ConfigView, EventType, FilterStats,
     LegacyImportReport, NotifyTestResult, PollView, ProductPage, ProductQuery, RouteTag,
     Rule, RuleInput, Scene, StatusEvent, SummaryView, VendorStat, EventView, AlertView, HistoryView,
+    WatchNotice,
 };
 use crate::monitor::alerts;
 use crate::monitor::engine::StatusSink;
@@ -116,6 +117,12 @@ pub fn watch_toggle(state: State<'_, AppState>, product_id: i64) -> Result<bool,
         .toggle_watch(product_id)
         .map_err(db_err)?
         .ok_or_else(|| ipc_err("PRODUCT_NOT_FOUND", "套餐不存在"))
+}
+
+/// 取走"升级后没找回的关注"名单（取走即清空，只能取到一次）；没有待提醒的内容返回 null
+#[tauri::command]
+pub fn notice_take(state: State<'_, AppState>) -> Result<Option<WatchNotice>, String> {
+    state.db.take_watch_notice().map_err(db_err)
 }
 
 // ---------- 事件 / 动态 / 告警 / 采集日志 ----------

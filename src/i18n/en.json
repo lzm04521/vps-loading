@@ -326,6 +326,11 @@
     "updateAvailableDesc": "v{{version}} has been released. Go to the About page to upgrade.",
     "goToUpdate": "Go to update"
   },
+  "watchNotice": {
+    "title": "{{count}} watched product(s) not found",
+    "body": "They are missing from the data after the upgrade and may have been renamed or delisted. Check the products page and watch them again.",
+    "go": "Open products"
+  },
   "errors": {
     "INTERNAL": "Internal error: {{detail}}",
     "RULE_INVALID": "Invalid rule: {{detail}}",

@@ -308,3 +308,8 @@ export interface StatusEvent {
   message: string;
   at: string;
 }
+
+/** 升级后没找回的关注名单；后端取走即清空，所以只能拿到一次 */
+export interface WatchNotice {
+  items: { vendorName: string; seriesName: string; name: string }[];
+}

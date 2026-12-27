@@ -326,6 +326,11 @@
     "updateAvailableDesc": "v{{version}} 已发布，可到“关于”页面完成升级。",
     "goToUpdate": "前往升级"
   },
+  "watchNotice": {
+    "title": "有 {{count}} 个关注的商品没找回",
+    "body": "升级后的数据里没找到它们，可能已改名或下架，请到库存页确认后重新关注。",
+    "go": "去库存页"
+  },
   "errors": {
     "INTERNAL": "内部错误：{{detail}}",
     "RULE_INVALID": "规则参数不合法：{{detail}}",

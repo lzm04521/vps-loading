@@ -14,6 +14,7 @@ import {
 } from "@ant-design/icons";
 import { useTranslation } from "react-i18next";
 import { useEffect, useRef } from "react";
+import WatchNotice from "./components/WatchNotice";
 import About from "./pages/About";
 import Alerts from "./pages/Alerts";
 import Dashboard from "./pages/Dashboard";
@@ -86,6 +87,7 @@ function AppLayout() {
   return (
     <Layout style={{ minHeight: "100vh" }}>
       <StartupUpdateCheck />
+      <WatchNotice />
       <Sider
         theme="dark"
         width={200}
