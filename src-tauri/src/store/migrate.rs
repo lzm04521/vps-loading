@@ -246,6 +246,13 @@ mod tests {
         })
         .unwrap();
         assert_eq!(db.toggle_watch(ids[1]).unwrap(), Some(true));
+        // 升级前就已下线的商品 3 也被关注着：升级记名单时不该记它
+        db.with_conn(|c| {
+            c.execute("UPDATE products SET active = 0 WHERE id = ?1", [ids[2]])?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.toggle_watch(ids[2]).unwrap(), Some(true));
         db.meta_set("etag", "\"abc\"").unwrap();
         db.meta_set("last_modified", "Mon, 01 Jan 2024 00:00:00 GMT").unwrap();
         db.meta_set("content_hash", "deadbeef").unwrap();

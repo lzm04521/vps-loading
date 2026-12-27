@@ -546,6 +546,21 @@ pub struct Counts {
     pub alerts_24h: i64,
 }
 
+/// 升级后没找回的关注名单：升级后第一轮采集写入，前端取走即清空
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchNotice {
+    pub items: Vec<WatchNoticeItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchNoticeItem {
+    pub vendor_name: String,
+    pub series_name: String,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SummaryView {

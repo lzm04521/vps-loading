@@ -14,7 +14,7 @@ use crate::model::{CollectResult, StatusEvent, utcnow_iso};
 use crate::monitor::diff;
 use crate::monitor::normalize;
 use crate::provider::{FetchOutcome, SourceProvider};
-use crate::store::{catalog, events, meta, polls, source_history, Database};
+use crate::store::{catalog, events, meta, polls, source_history, watchlist, Database};
 
 /// 引擎对 UI 的出站口抽象（引擎不感知 Tauri；测试注入假 sink）
 pub trait StatusSink: Send + Sync {
@@ -116,16 +116,16 @@ pub async fn run_collect_cycle(ctx: &CollectCtx, force: bool) -> (CollectResult,
     let started = Instant::now();
     let fetched_at = utcnow_iso();
     let cfg = ctx.config.read();
+    // 升级后的第一轮采集：旧记录还没认领，这一轮必须真的取、真的进事务
+    let settling = ctx.db.meta_get("identity_settled").ok().flatten().as_deref() == Some("0");
 
-    let etag = if force {
-        None
+    let (etag, last_modified) = if force || settling {
+        (None, None)
     } else {
-        stored_cursor(&ctx.db, "etag")
-    };
-    let last_modified = if force {
-        None
-    } else {
-        stored_cursor(&ctx.db, "last_modified")
+        (
+            stored_cursor(&ctx.db, "etag"),
+            stored_cursor(&ctx.db, "last_modified"),
+        )
     };
 
     // 1. 拉取
@@ -195,7 +195,8 @@ pub async fn run_collect_cycle(ctx: &CollectCtx, force: bool) -> (CollectResult,
         hasher.update(text.as_bytes());
         format!("{:x}", hasher.finalize())
     };
-    if !force && ctx.db.meta_get("content_hash").ok().flatten().as_deref() == Some(content_hash.as_str())
+    if !force && !settling
+        && ctx.db.meta_get("content_hash").ok().flatten().as_deref() == Some(content_hash.as_str())
     {
         tracing::debug!("内容哈希未变化，跳过 diff");
         return (
@@ -249,9 +250,10 @@ pub async fn run_collect_cycle(ctx: &CollectCtx, force: bool) -> (CollectResult,
             "解析结果为空，已拒绝本次更新（避免误判全部下架）",
         );
     }
-    // 分母用本轮之前的在用数：下线的行只增不删，拿全表行数比的话总有一天每轮都被拒
+    // 分母用本轮之前的在用数：下线的行只增不删，拿全表行数比的话总有一天每轮都被拒。
+    // 升级后的第一轮不判（见上）
     let previous_active = ctx.db.active_product_count().unwrap_or(0);
-    if previous_active > 0 && (groups.len() as i64) < previous_active / 2 {
+    if !settling && previous_active > 0 && (groups.len() as i64) < previous_active / 2 {
         return refuse(
             &ctx.db,
             &fetched_at,
@@ -272,16 +274,25 @@ pub async fn run_collect_cycle(ctx: &CollectCtx, force: bool) -> (CollectResult,
     let mut added: i64 = 0;
 
     let tx_outcome = ctx.db.with_tx(|tx| {
+        // 首次入库、升级后的第一轮：新品照常入库但不发新品事件
         apply_snapshot(
             tx,
             &snapshot,
             &groups,
             &fetched_at,
-            is_first,
+            is_first || settling,
             &mut pending,
             &mut added,
         )?;
         let removed = catalog::mark_inactive(tx, &fetched_at)?;
+        // 升级后第一轮的关注检查，和"第一轮完成"标记在同一个事务里落库
+        if settling {
+            let lost = watchlist::settle_watch_check(tx, &fetched_at)?;
+            if !lost.is_empty() {
+                tracing::info!("升级后有 {} 个关注的商品没找回", lost.len());
+            }
+            meta::set(tx, "identity_settled", "1")?;
+        }
         source_history::upsert(tx, &snapshot.history)?;
         let (total, ok_count, oos_count) = catalog::snapshot_counts(tx)?;
         let duration = started.elapsed().as_millis();
@@ -669,7 +680,7 @@ fn apply_snapshot(
 mod tests {
     use super::*;
     use crate::config::ConfigStore;
-    use crate::model::RequestConfig;
+    use crate::model::{RequestConfig, WatchNotice, WatchNoticeItem};
     use crate::monitor::normalize::test_util::sample_product_draft;
     use crate::provider::SourceError;
     use async_trait::async_trait;
@@ -1112,6 +1123,184 @@ mod tests {
         assert!(!r3.ok);
         assert!(r3.error.unwrap().contains("套餐数量异常下降（6 -> 2）"));
         assert_eq!(ctx.db.active_product_count().unwrap(), 6);
+    }
+
+    /// 升级后第一轮：内容哈希、版本标记都对得上也不走短路，请求不带条件头；
+    /// 新品照常入库但不出事件；第一轮跑完恢复原样（数量保护另见下一条）
+    #[tokio::test]
+    async fn settling_round_bypasses_short_circuits() {
+        let dir = tempfile::tempdir().unwrap();
+        let round2 = payload(&[
+            ("p1", "A", "东京", "https://a.example/buy", true),
+            ("p2", "B", "东京", "https://b.example/buy", true),
+        ]);
+        let provider = ScriptedProvider::new(vec![
+            Some((payload(&[("p1", "A", "东京", "https://a.example/buy", true)]), None, None)),
+            Some((round2.clone(), Some("abc".into()), None)),
+            Some((round2.clone(), Some("abc".into()), None)),
+        ]);
+        let ctx = test_ctx(dir.path(), provider.clone());
+        run_collect_cycle(&ctx, false).await;
+        // 模拟升级后的状态：库里存的内容哈希、版本标记都与下一轮响应相同
+        let hash = {
+            let mut hasher = Sha256::new();
+            hasher.update(round2.as_bytes());
+            format!("{:x}", hasher.finalize())
+        };
+        ctx.db.meta_set("content_hash", &hash).unwrap();
+        ctx.db.meta_set("etag", "abc").unwrap();
+        ctx.db.meta_set("identity_settled", "0").unwrap();
+
+        let (r2, _) = run_collect_cycle(&ctx, false).await;
+        assert!(r2.ok, "{:?}", r2.error);
+        assert_eq!((r2.added, r2.events), (Some(1), Some(0)));
+        assert_eq!(provider.seen.lock().unwrap()[1], (None, None));
+        assert_eq!(ctx.db.meta_get("identity_settled").unwrap().as_deref(), Some("1"));
+
+        // 之后的轮次恢复：同样的内容走哈希短路（不进事务、不统计事件），请求照常带版本标记
+        let (r3, _) = run_collect_cycle(&ctx, false).await;
+        assert!(r3.ok && !r3.changed);
+        assert_eq!(r3.events, None);
+        assert_eq!(provider.seen.lock().unwrap()[2], (Some("abc".into()), None));
+    }
+
+    /// 升级后第一轮不判数量骤降（旧记录还没认领时容易被误拒）
+    #[tokio::test]
+    async fn settling_round_skips_count_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let ids: Vec<String> = (0..10).map(|i| format!("p{i}")).collect();
+        let urls: Vec<String> = (0..10).map(|i| format!("https://x.example/{i}")).collect();
+        let ten: Vec<(&str, &str, &str, &str, bool)> = ids
+            .iter()
+            .zip(&urls)
+            .map(|(id, url)| (id.as_str(), "商品", "东京", url.as_str(), true))
+            .collect();
+        let provider = ScriptedProvider::new(vec![
+            Some((payload(&ten), None, None)),
+            Some((payload(&ten[..2]), None, None)),
+        ]);
+        let ctx = test_ctx(dir.path(), provider);
+        run_collect_cycle(&ctx, false).await;
+        ctx.db.meta_set("identity_settled", "0").unwrap();
+
+        let (r2, _) = run_collect_cycle(&ctx, false).await;
+        assert!(r2.ok, "{:?}", r2.error);
+        assert_eq!(r2.removed, Some(8));
+    }
+
+    /// 升级后第一轮只压新品事件；到货、售罄、调价照常比对
+    #[tokio::test]
+    async fn settling_round_keeps_stock_and_price_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let round2 = serde_json::json!({
+            "vendors": [{"key": "evoxt", "name": "Evoxt", "series": [{"key": "Standard", "name": "Standard", "products": [
+                {"id": "p1", "name": "A", "region": "东京", "buy_url": "https://a.example/buy", "price_usd": 6.0, "status": true},
+                {"id": "p2", "name": "B", "region": "东京", "buy_url": "https://b.example/buy", "price_usd": 6.0, "status": true}
+            ]}]}],
+            "history": []
+        })
+        .to_string();
+        let provider = ScriptedProvider::new(vec![
+            Some((payload(&[("p1", "A", "东京", "https://a.example/buy", false)]), None, None)),
+            Some((round2, None, None)),
+        ]);
+        let ctx = test_ctx(dir.path(), provider);
+        run_collect_cycle(&ctx, false).await;
+        ctx.db.meta_set("identity_settled", "0").unwrap();
+
+        let (r2, _) = run_collect_cycle(&ctx, false).await;
+        // 到货 + 涨价两条事件；新品 B 没有事件
+        assert_eq!((r2.added, r2.events), (Some(1), Some(2)));
+    }
+
+    /// 升级后第一轮失败：标记保持"未完成"，下一轮仍按第一轮处理；不写关注名单
+    #[tokio::test]
+    async fn failed_settling_round_stays_unsettled() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![
+            Some((payload(&[("p1", "A", "东京", "https://a.example/buy", true)]), None, None)),
+            None,
+        ]);
+        let ctx = test_ctx(dir.path(), provider);
+        run_collect_cycle(&ctx, false).await;
+        ctx.db.meta_set("identity_settled", "0").unwrap();
+
+        let (r2, _) = run_collect_cycle(&ctx, false).await;
+        assert!(!r2.ok);
+        assert_eq!(ctx.db.meta_get("identity_settled").unwrap().as_deref(), Some("0"));
+        assert_eq!(ctx.db.meta_get("watch_notice").unwrap(), None);
+    }
+
+    /// 升级后第一轮的关注检查：升级那一刻在用的关注里没接上的进提醒名单，与"第一轮完成"同时落库；
+    /// 关注行不删（商品以后回来，关注还在）
+    #[tokio::test]
+    async fn settling_round_reports_lost_watches() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![
+            Some((payload(&[
+                ("a", "A", "东京", "https://a.example/buy", true),
+                ("b", "B", "东京", "https://b.example/buy", true),
+            ]), None, None)),
+            // A 改名后回来，B 没来
+            Some((payload(&[("a", "A2", "东京", "https://a.example/buy", true)]), None, None)),
+        ]);
+        let ctx = test_ctx(dir.path(), provider);
+        run_collect_cycle(&ctx, false).await;
+        let (a, b) = (row(&ctx.db, "a"), row(&ctx.db, "b"));
+        for pid in [a.id, b.id] {
+            assert_eq!(ctx.db.toggle_watch(pid).unwrap(), Some(true));
+        }
+        ctx.db.meta_set("identity_settled", "0").unwrap();
+        ctx.db
+            .meta_set("watch_at_upgrade", &format!("[{}, {}]", a.id, b.id))
+            .unwrap();
+
+        let (r2, _) = run_collect_cycle(&ctx, false).await;
+        assert!(r2.ok, "{:?}", r2.error);
+        let notice: WatchNotice =
+            serde_json::from_str(&ctx.db.meta_get("watch_notice").unwrap().unwrap()).unwrap();
+        assert_eq!(
+            notice.items,
+            vec![WatchNoticeItem {
+                vendor_name: "Evoxt".into(),
+                series_name: "Standard".into(),
+                name: "B".into(),
+            }]
+        );
+        assert_eq!(ctx.db.meta_get("identity_settled").unwrap().as_deref(), Some("1"));
+        // A 接上了：仍在用、仍被关注；B 下线，但关注行还在
+        assert_eq!(
+            (row(&ctx.db, "a").name, watched_count(&ctx.db, a.id)),
+            ("A2".to_string(), 1)
+        );
+        assert_eq!(ctx.db.active_product_count().unwrap(), 1);
+        assert_eq!(watched_count(&ctx.db, b.id), 1);
+    }
+
+    /// 升级前就已下线的关注不在名单里：这一轮没接上也不提醒
+    #[tokio::test]
+    async fn upgrade_time_inactive_watch_is_not_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![
+            Some((payload(&[
+                ("a", "A", "东京", "https://a.example/buy", true),
+                ("b", "B", "东京", "https://b.example/buy", true),
+            ]), None, None)),
+            Some((payload(&[("a", "A", "东京", "https://a.example/buy", true)]), None, None)),
+        ]);
+        let ctx = test_ctx(dir.path(), provider);
+        run_collect_cycle(&ctx, false).await;
+        let (a, b) = (row(&ctx.db, "a"), row(&ctx.db, "b"));
+        assert_eq!(ctx.db.toggle_watch(b.id).unwrap(), Some(true));
+        // 升级前 B 已下线：迁移记名单时不会记它
+        ctx.db.meta_set("identity_settled", "0").unwrap();
+        ctx.db
+            .meta_set("watch_at_upgrade", &format!("[{}]", a.id))
+            .unwrap();
+
+        let (r2, _) = run_collect_cycle(&ctx, false).await;
+        assert!(r2.ok, "{:?}", r2.error);
+        assert_eq!(ctx.db.meta_get("watch_notice").unwrap(), None);
     }
 
     /// 响应不带版本标记：清掉库里的旧标记，下一轮请求不再带条件头
