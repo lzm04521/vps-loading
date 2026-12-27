@@ -18,24 +18,19 @@ use crate::store::derive::{
 /// 商品身份：(商家键, 系列键, 商品名)
 pub type ProductKey = (String, String, String);
 
-/// products_map 的精简行（采集 diff 用）
+/// products 的精简行（采集认商品、比库存和价格用）
 #[derive(Debug, Clone)]
-pub struct ProductKeyRow {
+pub struct ProductRow {
     pub id: i64,
+    /// 上游编号；老记录升级后先写占位值，第一轮采集再对上或认领
+    pub source_id: String,
     pub vendor_key: String,
     pub series_key: String,
     pub name: String,
     pub status: i64,
     pub price_usd: Option<f64>,
-    /// 同名商品沿用库中记录时用来对上号
     pub region: String,
     pub buy_url: String,
-}
-
-impl ProductKeyRow {
-    pub fn key(&self) -> ProductKey {
-        (self.vendor_key.clone(), self.series_key.clone(), self.name.clone())
-    }
 }
 
 /// 告警匹配/消息拼装需要的完整产品信息（联表 vendors + watchlist）
@@ -87,12 +82,13 @@ pub fn upsert_series(
 pub fn insert_product(conn: &Connection, p: &ProductDraft, now: &str) -> rusqlite::Result<i64> {
     conn.execute(
         "INSERT INTO products(
-            vendor_key, series_key, series_name, name, price, price_usd,
+            source_id, vendor_key, series_key, series_name, name, price, price_usd,
             region, region_cn, region_flag, unit, spec_json, route, ip_attr,
             promo, promo_exp, buy_url, buy_mode, blog_url, order_text,
             status, active, first_seen, last_seen, last_change
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)",
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)",
         params![
+            p.source_id,
             p.vendor_key,
             p.series_key,
             p.series_name,
@@ -121,16 +117,22 @@ pub fn insert_product(conn: &Connection, p: &ProductDraft, now: &str) -> rusqlit
     Ok(conn.last_insert_rowid())
 }
 
+/// 按本轮数据更新一行：连编号和四个身份字段一起写，上游改名、挪系列、认领换编号都在这里落实
 pub fn update_product(conn: &Connection, pid: i64, p: &ProductDraft, now: &str) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE products SET
-            series_name = ?, price = ?, price_usd = ?, region = ?, region_cn = ?,
+            source_id = ?, vendor_key = ?, series_key = ?, series_name = ?, name = ?,
+            price = ?, price_usd = ?, region = ?, region_cn = ?,
             region_flag = ?, unit = ?, spec_json = ?, route = ?, ip_attr = ?,
             promo = ?, promo_exp = ?, buy_url = ?, buy_mode = ?, blog_url = ?,
             order_text = ?, status = ?, active = 1, last_seen = ?
         WHERE id = ?",
         params![
+            p.source_id,
+            p.vendor_key,
+            p.series_key,
             p.series_name,
+            p.name,
             p.price,
             p.price_usd,
             p.region,
@@ -182,30 +184,26 @@ pub fn snapshot_counts(conn: &Connection) -> rusqlite::Result<(i64, i64, i64)> {
 
 // ---------- Database 方法 ----------
 
-/// 事务内可用的全量产品键值映射（采集 diff 用）
-pub fn products_map_conn(
-    conn: &Connection,
-) -> rusqlite::Result<HashMap<ProductKey, ProductKeyRow>> {
-    let mut stmt = conn
-        .prepare("SELECT id, vendor_key, series_key, name, status, price_usd, region, buy_url FROM products")?;
+/// 事务内可用的商品行（全部行，不限在用状态；采集认商品用，索引由调用方建）
+pub fn product_rows_conn(conn: &Connection) -> rusqlite::Result<Vec<ProductRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, source_id, vendor_key, series_key, name, status, price_usd, region, buy_url
+         FROM products ORDER BY id",
+    )?;
     let rows = stmt.query_map([], |row| {
-        Ok(ProductKeyRow {
+        Ok(ProductRow {
             id: row.get(0)?,
-            vendor_key: row.get(1)?,
-            series_key: row.get(2)?,
-            name: row.get(3)?,
-            status: row.get(4)?,
-            price_usd: row.get(5)?,
-            region: row.get(6)?,
-            buy_url: row.get(7)?,
+            source_id: row.get(1)?,
+            vendor_key: row.get(2)?,
+            series_key: row.get(3)?,
+            name: row.get(4)?,
+            status: row.get(5)?,
+            price_usd: row.get(6)?,
+            region: row.get(7)?,
+            buy_url: row.get(8)?,
         })
     })?;
-    let mut map = HashMap::new();
-    for row in rows {
-        let row = row?;
-        map.insert(row.key(), row);
-    }
-    Ok(map)
+    rows.collect()
 }
 
 // ---------- 库存页筛选的派生条件 ----------
@@ -351,8 +349,15 @@ fn region_rank(code: &str) -> usize {
 }
 
 impl Database {
-    pub fn products_map(&self) -> rusqlite::Result<HashMap<(String, String, String), ProductKeyRow>> {
-        self.with_conn(products_map_conn)
+    pub fn product_rows(&self) -> rusqlite::Result<Vec<ProductRow>> {
+        self.with_conn(product_rows_conn)
+    }
+
+    /// 在用（未下线）的商品数：数量骤降保护按它判断
+    pub fn active_product_count(&self) -> rusqlite::Result<i64> {
+        self.with_conn(|c| {
+            c.query_row("SELECT COUNT(*) FROM products WHERE active = 1", [], |r| r.get(0))
+        })
     }
 
     pub fn product_count(&self) -> rusqlite::Result<i64> {
@@ -406,8 +411,13 @@ impl Database {
                 [],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
             )?;
-            let watched: i64 =
-                c.query_row("SELECT COUNT(*) FROM watchlist", [], |r| r.get(0))?;
+            // 只数商品还在用的关注（下线的商品不再计入）
+            let watched: i64 = c.query_row(
+                "SELECT COUNT(*) FROM watchlist w JOIN products p ON p.id = w.product_id
+                 WHERE p.active = 1",
+                [],
+                |r| r.get(0),
+            )?;
             let events_24h: i64 = c.query_row(
                 "SELECT COUNT(*) FROM events WHERE created_at >= ?",
                 params![since],
@@ -656,11 +666,13 @@ mod tests {
         let d1 = test_util::sample_product_draft();
         let mut d2 = test_util::sample_product_draft();
         d2.name = "东京 2C2G".into();
+        d2.source_id = "vultr-default-tokyo-2c2g".into();
         d2.status = 0;
         // 第二个商家，验证供应商多选过滤
         let mut d3 = test_util::sample_product_draft();
         d3.vendor_key = "bwg".into();
         d3.name = "东京 1C1G BWG".into();
+        d3.source_id = "bwg-default-tokyo-1c1g".into();
         d3.status = 0;
 
         db.with_tx(|tx| {
@@ -709,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn mark_inactive_and_map() {
+    fn mark_inactive_and_list() {
         let db = test_db();
         let d = test_util::sample_product_draft();
         db.with_tx(|tx| {
@@ -719,8 +731,12 @@ mod tests {
         })
         .unwrap();
 
-        let map = db.products_map().unwrap();
-        assert_eq!(map.len(), 1);
+        let rows = db.product_rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, 1);
+        assert_eq!(rows[0].source_id, "vultr-default-tokyo-1c1g");
+        assert_eq!(rows[0].name, "东京 1C1G");
+        assert_eq!((rows[0].region.as_str(), rows[0].buy_url.as_str()), ("JP", "https://example.com/buy"));
 
         // 下一轮未见 → 下线
         let removed = db
@@ -728,6 +744,108 @@ mod tests {
             .unwrap();
         assert_eq!(removed, 1);
         assert_eq!(db.query_products(&ProductQuery::default()).unwrap().total, 0);
+    }
+
+    /// 一款上游商品一条记录：名字、地区都不同也只是编号相同，也不允许
+    #[test]
+    fn source_id_is_unique_in_products() {
+        let db = test_db();
+        let d = test_util::sample_product_draft();
+        db.with_tx(|tx| {
+            upsert_vendor(tx, "vultr", "Vultr", "")?;
+            upsert_series(tx, "vultr", "默认", "默认", "东京")?;
+            insert_product(tx, &d, "2026-01-01T00:00:00+00:00")?;
+            let mut same_id = d.clone();
+            same_id.name = "东京 2C2G".into();
+            same_id.region = "US".into();
+            assert!(insert_product(tx, &same_id, "2026-01-01T00:00:00+00:00").is_err());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.product_count().unwrap(), 1);
+    }
+
+    /// 更新时连编号和四个身份字段一起写：上游改名、挪系列、换编号都在这里落实
+    #[test]
+    fn update_product_rewrites_identity_fields() {
+        let db = test_db();
+        let mut d = test_util::sample_product_draft();
+        db.with_tx(|tx| {
+            upsert_vendor(tx, "vultr", "Vultr", "")?;
+            upsert_vendor(tx, "dmit", "DMIT", "")?;
+            upsert_series(tx, "vultr", "默认", "默认", "东京")?;
+            upsert_series(tx, "dmit", "Pro", "Pro", "洛杉矶")?;
+            insert_product(tx, &d, "2026-01-01T00:00:00+00:00")?;
+            Ok(())
+        })
+        .unwrap();
+
+        d.source_id = "dmit-pro-lax-1c1g".into();
+        d.vendor_key = "dmit".into();
+        d.series_key = "Pro".into();
+        d.series_name = "Pro".into();
+        d.name = "洛杉矶 1C1G".into();
+        db.with_tx(|tx| update_product(tx, 1, &d, "2026-02-01T00:00:00+00:00"))
+            .unwrap();
+
+        let rows = db.product_rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.id, 1);
+        assert_eq!(row.source_id, "dmit-pro-lax-1c1g");
+        assert_eq!(row.vendor_key, "dmit");
+        assert_eq!(row.series_key, "Pro");
+        assert_eq!(row.name, "洛杉矶 1C1G");
+    }
+
+    /// 总览的"关注"数只数商品还在用的
+    #[test]
+    fn watched_count_only_counts_active_products() {
+        let db = test_db();
+        let d = test_util::sample_product_draft();
+        let pid = db
+            .with_tx(|tx| {
+                upsert_vendor(tx, "vultr", "Vultr", "")?;
+                upsert_series(tx, "vultr", "默认", "默认", "东京")?;
+                insert_product(tx, &d, "2026-01-01T00:00:00+00:00")
+            })
+            .unwrap();
+        assert_eq!(db.toggle_watch(pid).unwrap(), Some(true));
+        assert_eq!(db.counts().unwrap().watched, 1);
+
+        // 商品下线后不再计入；关注本身还在
+        db.with_tx(|tx| mark_inactive(tx, "2026-01-02T00:00:00+00:00"))
+            .unwrap();
+        let counts = db.counts().unwrap();
+        assert_eq!(counts.watched, 0);
+        assert_eq!(counts.total, 0);
+    }
+
+    /// 在用数不含已下线的行；全表行数照旧
+    #[test]
+    fn active_product_count_excludes_inactive() {
+        let db = test_db();
+        let d1 = test_util::sample_product_draft();
+        let mut d2 = test_util::sample_product_draft();
+        d2.name = "东京 2C2G".into();
+        d2.source_id = "vultr-default-tokyo-2c2g".into();
+        db.with_tx(|tx| {
+            upsert_vendor(tx, "vultr", "Vultr", "")?;
+            upsert_series(tx, "vultr", "默认", "默认", "东京")?;
+            insert_product(tx, &d1, "2026-01-01T00:00:00+00:00")?;
+            insert_product(tx, &d2, "2026-01-01T00:00:00+00:00")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.active_product_count().unwrap(), 2);
+
+        db.with_tx(|tx| {
+            tx.execute("UPDATE products SET active = 0 WHERE source_id = ?1", [&d2.source_id])?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.active_product_count().unwrap(), 1);
+        assert_eq!(db.product_count().unwrap(), 2);
     }
 
     /// 造一款套餐用的一行
@@ -788,6 +906,7 @@ mod tests {
                 let mut d = test_util::sample_product_draft();
                 d.vendor_key = "bwg".into();
                 d.name = r.name.into();
+                d.source_id = format!("bwg-default-{}", r.name);
                 d.region_cn = r.region_cn.into();
                 d.route = r.route.into();
                 d.spec_json = r.spec_json.into();

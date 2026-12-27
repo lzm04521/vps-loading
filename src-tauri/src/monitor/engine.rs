@@ -3,7 +3,7 @@
 //! 与旧版 collector.py 行为对齐；6 段重复的"计数→record_poll→meta_set→return"
 //! 收敛为一个 finish_poll 收尾函数。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -443,7 +443,7 @@ fn stored_fingerprint(p: &normalize::ProductDraft) -> String {
 /// 再退到地区唯一的；其余按固定顺序取第一个，与上游顺序无关
 fn pick_candidate<'a>(
     cands: &[&'a normalize::ProductDraft],
-    old: Option<&catalog::ProductKeyRow>,
+    old: Option<&catalog::ProductRow>,
 ) -> &'a normalize::ProductDraft {
     if let [only] = cands {
         return only;
@@ -485,7 +485,10 @@ fn apply_snapshot(
         catalog::upsert_series(tx, &series.vendor_key, &series.key, &series.name, &series.region)?;
     }
 
-    let existing = catalog::products_map_conn(tx)?;
+    let existing: HashMap<catalog::ProductKey, catalog::ProductRow> = catalog::product_rows_conn(tx)?
+        .into_iter()
+        .map(|row| ((row.vendor_key.clone(), row.series_key.clone(), row.name.clone()), row))
+        .collect();
     for (key, candidates) in groups {
         // 同名商品只落库一款：延续库里已有的那一条，没有才按固定顺序取
         let product = pick_candidate(candidates, existing.get(key));
@@ -649,9 +652,10 @@ mod tests {
         d
     }
 
-    fn stored(region: &str, buy_url: &str) -> catalog::ProductKeyRow {
-        catalog::ProductKeyRow {
+    fn stored(region: &str, buy_url: &str) -> catalog::ProductRow {
+        catalog::ProductRow {
             id: 1,
+            source_id: String::new(),
             vendor_key: "vultr".into(),
             series_key: "默认".into(),
             name: "东京 1C1G".into(),

@@ -8,6 +8,7 @@ pub mod catalog;
 pub mod derive;
 pub mod events;
 pub mod meta;
+pub mod migrate;
 pub mod polls;
 pub mod rules;
 pub mod source_history;
@@ -20,29 +21,10 @@ use std::time::Duration;
 
 use rusqlite::{Connection, TransactionBehavior};
 
-/// 与旧版 db.py 完全一致的 schema（新库直接建，旧库 CREATE IF NOT EXISTS 幂等）。
-pub const SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS meta (
-    key TEXT PRIMARY KEY,
-    value TEXT
-);
-
-CREATE TABLE IF NOT EXISTS vendors (
-    key TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    logo TEXT NOT NULL DEFAULT ''
-);
-
-CREATE TABLE IF NOT EXISTS series (
-    vendor_key TEXT NOT NULL,
-    key TEXT NOT NULL,
-    name TEXT NOT NULL,
-    region TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY (vendor_key, key)
-);
-
-CREATE TABLE IF NOT EXISTS products (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+/// products 的列定义。新库建表（`schema`）与老库升级（`migrate`）共用，两处结构不会走样。
+/// 对 source_id 的约束只能写在这里：老库先执行 `schema` 时还没有这一列，单独的语句会报错
+pub(crate) const PRODUCTS_COLUMNS: &str = "id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id TEXT NOT NULL,
     vendor_key TEXT NOT NULL,
     series_key TEXT NOT NULL,
     series_name TEXT NOT NULL DEFAULT '',
@@ -67,13 +49,38 @@ CREATE TABLE IF NOT EXISTS products (
     first_seen TEXT NOT NULL,
     last_seen TEXT NOT NULL,
     last_change TEXT,
-    UNIQUE (vendor_key, series_key, name)
-);
-CREATE INDEX IF NOT EXISTS idx_products_status ON products(status);
+    UNIQUE (source_id)";
+
+pub(crate) const PRODUCTS_INDEXES: &str = "CREATE INDEX IF NOT EXISTS idx_products_status ON products(status);
 CREATE INDEX IF NOT EXISTS idx_products_vendor ON products(vendor_key);
 CREATE INDEX IF NOT EXISTS idx_products_region ON products(region_cn);
 CREATE INDEX IF NOT EXISTS idx_products_price ON products(price_usd);
-CREATE INDEX IF NOT EXISTS idx_products_active ON products(active);
+CREATE INDEX IF NOT EXISTS idx_products_active ON products(active);";
+
+/// 建库语句：除 products（按上游编号唯一）外与旧版 db.py 一致；新库直接建，旧库 CREATE IF NOT EXISTS 幂等
+pub fn schema() -> String {
+    format!(
+        r#"CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
+
+CREATE TABLE IF NOT EXISTS vendors (
+    key TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    logo TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS series (
+    vendor_key TEXT NOT NULL,
+    key TEXT NOT NULL,
+    name TEXT NOT NULL,
+    region TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (vendor_key, key)
+);
+
+CREATE TABLE IF NOT EXISTS products ({PRODUCTS_COLUMNS});
+{PRODUCTS_INDEXES}
 
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -151,7 +158,9 @@ CREATE TABLE IF NOT EXISTS alerts (
 CREATE INDEX IF NOT EXISTS idx_alerts_sent ON alerts(sent_at);
 CREATE INDEX IF NOT EXISTS idx_alerts_product ON alerts(product_id);
 CREATE INDEX IF NOT EXISTS idx_alerts_rule ON alerts(rule_id);
-"#;
+"#
+    )
+}
 
 pub struct Database {
     path: PathBuf,
@@ -169,6 +178,8 @@ impl Database {
             path: path.to_path_buf(),
             conn: Mutex::new(conn),
         };
+        // 顺序固定：先升级、再建表——建表语句假定 products 已是新结构
+        migrate::upgrade(&db).map_err(|e| format!("升级数据库失败: {e}"))?;
         db.init_schema().map_err(|e| format!("初始化数据库失败: {e}"))?;
         Ok(db)
     }
@@ -190,7 +201,7 @@ impl Database {
     }
 
     fn init_schema(&self) -> rusqlite::Result<()> {
-        self.lock_conn().execute_batch(SCHEMA)?;
+        self.lock_conn().execute_batch(&schema())?;
         // 默认规则播种（与旧版一致：仅首次）
         if meta::get(&self.lock_conn(), "rules_seeded")?.as_deref() != Some("1") {
             if self.list_rules(false)?.is_empty() {
@@ -252,6 +263,8 @@ impl Database {
             let mut conn = self.lock_conn();
             *conn = Self::open_conn(&self.path).map_err(|e| format!("重开数据库失败: {e}"))?;
         }
+        // 导入进来的可能是老版本的库：同样先升级再建表
+        migrate::upgrade(self).map_err(|e| format!("升级导入的数据库失败: {e}"))?;
         self.init_schema().map_err(|e| format!("重建 schema 失败: {e}"))
     }
 }
