@@ -48,7 +48,7 @@ pub struct PendingEvent {
 }
 
 /// 未变化/失败路径的统一收尾：落 polls 行 + meta 游标，返回 CollectResult。
-/// `new_cursors` 为 Some 时把响应游标写入 meta（304/哈希命中路径）。
+/// `new_cursors` 为 Some 时把这次响应里的游标写入 meta（304/哈希命中路径），没带的写空串。
 #[allow(clippy::too_many_arguments)]
 fn finish_poll(
     db: &Database,
@@ -83,12 +83,9 @@ fn finish_poll(
         tracing::warn!("更新 last_error 失败: {e}");
     }
     if let Some((etag, lm)) = new_cursors {
-        if let Some(e) = etag {
-            let _ = db.meta_set("etag", e);
-        }
-        if let Some(l) = lm {
-            let _ = db.meta_set("last_modified", l);
-        }
+        // 版本标记以这次响应为准，没带就清空
+        let _ = db.meta_set("etag", etag.as_deref().unwrap_or(""));
+        let _ = db.meta_set("last_modified", lm.as_deref().unwrap_or(""));
     }
     CollectResult {
         ok: error.is_none(),
@@ -109,6 +106,11 @@ fn current_counts(db: &Database) -> Option<(i64, i64, i64)> {
     db.counts().ok().map(|c| (c.total, c.ok, c.oos))
 }
 
+/// 库里的版本标记；空串等于没有（数据源不返回版本标记时存的是空串）
+fn stored_cursor(db: &Database, key: &str) -> Option<String> {
+    db.meta_get(key).ok().flatten().filter(|v| !v.is_empty())
+}
+
 /// 执行一次采集。返回 (结果, 待告警事件)。
 pub async fn run_collect_cycle(ctx: &CollectCtx, force: bool) -> (CollectResult, Vec<PendingEvent>) {
     let started = Instant::now();
@@ -118,12 +120,12 @@ pub async fn run_collect_cycle(ctx: &CollectCtx, force: bool) -> (CollectResult,
     let etag = if force {
         None
     } else {
-        ctx.db.meta_get("etag").ok().flatten()
+        stored_cursor(&ctx.db, "etag")
     };
     let last_modified = if force {
         None
     } else {
-        ctx.db.meta_get("last_modified").ok().flatten()
+        stored_cursor(&ctx.db, "last_modified")
     };
 
     // 1. 拉取
@@ -196,8 +198,6 @@ pub async fn run_collect_cycle(ctx: &CollectCtx, force: bool) -> (CollectResult,
     if !force && ctx.db.meta_get("content_hash").ok().flatten().as_deref() == Some(content_hash.as_str())
     {
         tracing::debug!("内容哈希未变化，跳过 diff");
-        let merged_etag = resp_etag.clone().or(etag.clone());
-        let merged_lm = resp_lm.clone().or(last_modified.clone());
         return (
             finish_poll(
                 &ctx.db,
@@ -205,10 +205,10 @@ pub async fn run_collect_cycle(ctx: &CollectCtx, force: bool) -> (CollectResult,
                 started.elapsed().as_millis(),
                 Some(200),
                 current_counts(&ctx.db),
-                merged_etag.as_deref(),
-                merged_lm.as_deref(),
+                resp_etag.as_deref(),
+                resp_lm.as_deref(),
                 None,
-                Some((&merged_etag, &merged_lm)),
+                Some((&resp_etag, &resp_lm)),
             ),
             vec![],
         );
@@ -306,12 +306,9 @@ pub async fn run_collect_cycle(ctx: &CollectCtx, force: bool) -> (CollectResult,
         meta::set(tx, "last_success", &fetched_at)?;
         meta::set(tx, "last_error", "")?;
         meta::set(tx, "content_hash", &content_hash)?;
-        if let Some(e) = &resp_etag {
-            meta::set(tx, "etag", e)?;
-        }
-        if let Some(l) = &resp_lm {
-            meta::set(tx, "last_modified", l)?;
-        }
+        // 版本标记以这次响应为准，没带就清空
+        meta::set(tx, "etag", resp_etag.as_deref().unwrap_or(""))?;
+        meta::set(tx, "last_modified", resp_lm.as_deref().unwrap_or(""))?;
         if changed_any {
             meta::set(tx, "last_data_change", &fetched_at)?;
         }
@@ -742,5 +739,50 @@ mod tests {
         assert!(!r2.ok);
         assert!(r2.error.unwrap().contains("套餐数量异常下降（6 -> 2）"), "应按身份数拒绝");
         assert_eq!(ctx.db.counts().unwrap().total, 6);
+    }
+
+    /// 响应不带版本标记：清掉库里的旧标记，下一轮请求不再带条件头
+    #[tokio::test]
+    async fn response_without_validators_clears_stored_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![
+            Some((payload(&[("VM-1", "东京", "https://a.example/buy", true)]), None, None)),
+            Some((payload(&[("VM-1", "东京", "https://a.example/buy", true)]), None, None)),
+        ]);
+        let ctx = test_ctx(dir.path(), provider.clone());
+        ctx.db.meta_set("etag", "W/\"stale\"").unwrap();
+        ctx.db.meta_set("last_modified", "Fri, 25 Dec 2026 10:38:05 GMT").unwrap();
+
+        run_collect_cycle(&ctx, false).await;
+        assert_eq!(ctx.db.meta_get("etag").unwrap().as_deref(), Some(""));
+        assert_eq!(ctx.db.meta_get("last_modified").unwrap().as_deref(), Some(""));
+
+        // 第二轮内容未变，走哈希短路，同样不带旧标记
+        run_collect_cycle(&ctx, false).await;
+        assert_eq!(provider.seen.lock().unwrap()[1], (None, None));
+    }
+
+    /// 响应带了版本标记就覆盖；失败的一轮不动它
+    #[tokio::test]
+    async fn response_validators_replace_stored_cursor_and_failure_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = payload(&[("VM-1", "东京", "https://a.example/buy", true)]);
+        let provider = ScriptedProvider::new(vec![
+            Some((text, Some("W/\"new\"".into()), Some("Wed, 01 Jan 2026 00:00:00 GMT".into()))),
+            None,
+        ]);
+        let ctx = test_ctx(dir.path(), provider);
+        ctx.db.meta_set("etag", "W/\"stale\"").unwrap();
+
+        run_collect_cycle(&ctx, false).await;
+        assert_eq!(ctx.db.meta_get("etag").unwrap().as_deref(), Some("W/\"new\""));
+        assert_eq!(
+            ctx.db.meta_get("last_modified").unwrap().as_deref(),
+            Some("Wed, 01 Jan 2026 00:00:00 GMT")
+        );
+
+        let (failed, _) = run_collect_cycle(&ctx, false).await;
+        assert!(!failed.ok);
+        assert_eq!(ctx.db.meta_get("etag").unwrap().as_deref(), Some("W/\"new\""));
     }
 }

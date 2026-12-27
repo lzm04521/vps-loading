@@ -98,10 +98,11 @@ impl SourceProvider for KyoaProvider {
             if let Some(referer) = referer_for(url) {
                 builder = builder.header("Referer", referer);
             }
-            if let Some(etag) = etag {
+            // 空串等于没有游标（数据源不返回版本标记时本地存的是空串）
+            if let Some(etag) = etag.filter(|v| !v.is_empty()) {
                 builder = builder.header("If-None-Match", etag);
             }
-            if let Some(lm) = last_modified {
+            if let Some(lm) = last_modified.filter(|v| !v.is_empty()) {
                 builder = builder.header("If-Modified-Since", lm);
             }
 
@@ -621,5 +622,28 @@ mod tests {
             FetchOutcome::Modified { text, .. } => assert_eq!(text, BODY),
             _ => panic!("应为 Modified"),
         }
+    }
+
+    /// 本地游标是空串时不发条件请求头；有值才发
+    #[tokio::test]
+    async fn conditional_headers_follow_non_empty_cursors() {
+        let body = vec![(ok_head(BODY.len()), Duration::ZERO), (BODY.as_bytes().to_vec(), Duration::ZERO)];
+        let (url, requests) = spawn_server(body.clone(), Duration::ZERO).await;
+        KyoaProvider::new()
+            .fetch(&url, &request_with_timeout(5), Some(""), Some(""))
+            .await
+            .unwrap();
+        let raw = requests.lock().unwrap()[0].clone();
+        assert!(!raw.contains("if-none-match"), "{raw}");
+        assert!(!raw.contains("if-modified-since"), "{raw}");
+
+        let (url, requests) = spawn_server(body, Duration::ZERO).await;
+        KyoaProvider::new()
+            .fetch(&url, &request_with_timeout(5), Some("W/\"x\""), Some("Wed, 01 Jan 2026 00:00:00 GMT"))
+            .await
+            .unwrap();
+        let raw = requests.lock().unwrap()[0].clone();
+        assert!(raw.contains("if-none-match: w/\"x\""), "{raw}");
+        assert!(raw.contains("if-modified-since: wed, 01 jan 2026 00:00:00 gmt"), "{raw}");
     }
 }
