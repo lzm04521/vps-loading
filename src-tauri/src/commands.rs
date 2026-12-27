@@ -442,7 +442,7 @@ pub fn legacy_import(
             .config
             .update(|c: &mut AppConfig| {
                 if let Some(url) = &report.source_url {
-                    c.source_url = url.clone();
+                    c.source_url = crate::model::migrated_source_url(url).to_string();
                 }
                 if let Some(seconds) = interval {
                     c.poll_interval_seconds = seconds.clamp(60, 86_400);

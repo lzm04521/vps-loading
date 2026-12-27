@@ -187,10 +187,27 @@ pub fn utcnow_iso() -> String {
 
 // ---------- 配置 ----------
 
+/// 当前默认数据源：kyoa.de 网站读取的数据接口
+pub const DEFAULT_SOURCE_URL: &str = "https://kyoa.de/api/catalog";
+/// 2026-12-25 之前的默认数据源。老配置里一直是这个值的，升级后自动切到新地址
+pub const LEGACY_DEFAULT_SOURCE_URL: &str = "https://kyoa.de/data.js";
+
+/// 旧默认地址换成新默认地址，其余地址原样返回。存量配置迁移与旧版数据导入共用
+pub fn migrated_source_url(url: &str) -> &str {
+    if url == LEGACY_DEFAULT_SOURCE_URL {
+        DEFAULT_SOURCE_URL
+    } else {
+        url
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppConfig {
     pub source_url: String,
+    /// 数据源地址是否已从旧默认值迁走。只迁移一次；之后用户在设置页手动填回旧地址会被尊重
+    #[serde(default)]
+    pub source_url_migrated: bool,
     pub poll_interval_seconds: u64,
     pub request: RequestConfig,
     /// telegram bot token 不落配置文件，存 Windows 凭据管理器（secrets.rs）
@@ -204,7 +221,8 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            source_url: "https://kyoa.de/data.js".into(),
+            source_url: DEFAULT_SOURCE_URL.into(),
+            source_url_migrated: true,
             poll_interval_seconds: 180,
             request: RequestConfig::default(),
             telegram: TelegramConfig::default(),
@@ -212,6 +230,18 @@ impl Default for AppConfig {
             ntfy: NtfyConfig::default(),
             settings: AppSettings::default(),
         }
+    }
+}
+
+impl AppConfig {
+    /// 把一直在用旧默认地址、且还没迁移过的配置切到新地址（只做一次）。返回是否有字段变化
+    pub fn migrate_source_url(&mut self) -> bool {
+        if self.source_url_migrated {
+            return false;
+        }
+        self.source_url_migrated = true;
+        self.source_url = migrated_source_url(&self.source_url).to_string();
+        true
     }
 }
 
@@ -638,20 +668,59 @@ mod tests {
 
     #[test]
     fn app_config_defaults_and_forward_compat() {
+        // 结构体缺省：已是迁移过的状态（配置文件不存在时走的就是它）
+        assert!(AppConfig::default().source_url_migrated);
         let cfg: AppConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(cfg.source_url, "https://kyoa.de/data.js");
+        assert_eq!(cfg.source_url, DEFAULT_SOURCE_URL);
+        // 缺键时取字段级缺省 false，即使其余字段取的是结构体缺省
+        assert!(!cfg.source_url_migrated);
         assert_eq!(cfg.poll_interval_seconds, 180);
         assert!(cfg.settings.auto_start);
         assert!(cfg.ntfy.server_url.is_empty());
         assert!(cfg.ntfy.topic.is_empty());
-        // 旧配置缺 settings.log_level 键也能加载
+        // 旧配置缺 settings.log_level 键、缺迁移标记也能加载；缺标记读成 false
         let legacy: AppConfig =
             serde_json::from_str(r#"{"sourceUrl":"https://x/data.js","settings":{"language":"en"}}"#)
                 .unwrap();
         assert_eq!(legacy.source_url, "https://x/data.js");
+        assert!(!legacy.source_url_migrated);
         assert_eq!(legacy.settings.language, "en");
         assert_eq!(legacy.settings.log_level, "info");
         assert!(legacy.ntfy.server_url.is_empty());
         assert!(legacy.ntfy.topic.is_empty());
+    }
+
+    /// 迁移只做一次：未标记时把旧默认地址换成新地址并置标记；之后用户填回旧地址也被尊重
+    #[test]
+    fn migrate_source_url_runs_once_and_only_maps_legacy_default() {
+        let mut cfg = AppConfig {
+            source_url: LEGACY_DEFAULT_SOURCE_URL.into(),
+            source_url_migrated: false,
+            ..Default::default()
+        };
+        assert!(cfg.migrate_source_url());
+        assert_eq!(cfg.source_url, DEFAULT_SOURCE_URL);
+        assert!(cfg.source_url_migrated);
+
+        assert!(!cfg.migrate_source_url());
+        cfg.source_url = LEGACY_DEFAULT_SOURCE_URL.into();
+        assert!(!cfg.migrate_source_url());
+        assert_eq!(cfg.source_url, LEGACY_DEFAULT_SOURCE_URL);
+
+        let mut custom = AppConfig {
+            source_url: "https://mirror.example/data.js".into(),
+            source_url_migrated: false,
+            ..Default::default()
+        };
+        assert!(custom.migrate_source_url());
+        assert_eq!(custom.source_url, "https://mirror.example/data.js");
+    }
+
+    /// 旧版数据导入用的映射：只有等于旧默认值才换
+    #[test]
+    fn migrated_source_url_maps_exact_legacy_default_only() {
+        assert_eq!(migrated_source_url(LEGACY_DEFAULT_SOURCE_URL), DEFAULT_SOURCE_URL);
+        assert_eq!(migrated_source_url("https://mirror.example/data.js"), "https://mirror.example/data.js");
+        assert_eq!(migrated_source_url("https://kyoa.de/data.js/"), "https://kyoa.de/data.js/");
     }
 }

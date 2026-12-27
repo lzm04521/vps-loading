@@ -25,13 +25,20 @@ pub struct ConfigStore {
 impl ConfigStore {
     /// 从指定路径加载；文件不存在 → 返回默认配置（不视为错误）；JSON 损坏 → Corrupted。
     pub fn load_from(path: PathBuf) -> Result<Self, ConfigError> {
-        let config = match fs::read_to_string(&path) {
+        let mut config = match fs::read_to_string(&path) {
             Ok(text) => {
                 serde_json::from_str(&text).map_err(|e| ConfigError::Corrupted(e.to_string()))?
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => AppConfig::default(),
             Err(e) => return Err(e.into()),
         };
+        // 老配置：旧默认数据源地址切到新地址，并把迁移标记落盘
+        if config.migrate_source_url()
+            && let Err(e) = Self::save_to_disk(&config, &path)
+        {
+            // 写不回去也不阻塞启动：内存里已生效，下次保存设置时会一并落盘
+            eprintln!("迁移数据源地址后写回配置失败: {e}");
+        }
         Ok(Self {
             path,
             config: RwLock::new(config),
@@ -88,10 +95,52 @@ mod tests {
     fn missing_file_yields_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nonexistent-config.json");
-        let store = ConfigStore::load_from(path).unwrap();
+        let store = ConfigStore::load_from(path.clone()).unwrap();
         let cfg = store.read();
         assert_eq!(cfg.poll_interval_seconds, 180);
         assert_eq!(cfg.settings.language, "zh-CN");
+        // 缺省配置已是迁移过的状态：不写盘
+        assert!(!path.exists());
+        assert!(cfg.source_url_migrated);
+    }
+
+    /// 老配置：旧默认地址切到新地址，标记落盘，其余设置原样
+    #[test]
+    fn legacy_config_is_migrated_and_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, r#"{"sourceUrl":"https://kyoa.de/data.js","pollIntervalSeconds":120}"#).unwrap();
+        let cfg = ConfigStore::load_from(path.clone()).unwrap().read();
+        assert_eq!(cfg.source_url, crate::model::DEFAULT_SOURCE_URL);
+        assert!(cfg.source_url_migrated);
+        assert_eq!(cfg.poll_interval_seconds, 120);
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("https://kyoa.de/api/catalog"), "{saved}");
+        assert!(saved.contains("sourceUrlMigrated"), "{saved}");
+    }
+
+    /// 迁移过之后用户手动填回旧地址：重启加载不再改写，也不写盘
+    #[test]
+    fn manual_revert_to_legacy_url_is_respected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, r#"{"sourceUrl":"https://kyoa.de/data.js","sourceUrlMigrated":true}"#).unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+        let cfg = ConfigStore::load_from(path.clone()).unwrap().read();
+        assert_eq!(cfg.source_url, "https://kyoa.de/data.js");
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+
+    /// 标记为 false 但地址不是旧默认值：只置标记并写回，地址不动
+    #[test]
+    fn flag_is_set_without_touching_a_non_legacy_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, r#"{"sourceUrl":"https://kyoa.de/api/catalog"}"#).unwrap();
+        let cfg = ConfigStore::load_from(path.clone()).unwrap().read();
+        assert_eq!(cfg.source_url, "https://kyoa.de/api/catalog");
+        assert!(cfg.source_url_migrated);
+        assert!(fs::read_to_string(&path).unwrap().contains("sourceUrlMigrated"));
     }
 
     #[test]
