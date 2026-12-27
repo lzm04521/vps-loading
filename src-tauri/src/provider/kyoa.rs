@@ -1,7 +1,7 @@
-//! kyoa.de data.js 拉取与解析。
-//! 行为与旧版 source.py 对齐：条件请求、429/5xx 与网络错误退避重试（最多 3 次）、
-//! `window.DATA = {...};` 前缀剥除 + 首个 JSON 值流式解析（等价 Python raw_decode）。
-//! 超时按"停滞"算而不是按总时长算：上游文件已有十几 MB，慢但一直有数据的下载要让它读完。
+//! kyoa.de 数据拉取与解析：旧文件 data.js 与网站接口 /api/catalog 两种形态都认，
+//! 解析结果统一成旧文件的结构（见 `parse_payload`）。
+//! 行为与旧版 source.py 对齐：条件请求、429/5xx 与网络错误退避重试（最多 3 次）。
+//! 超时按"停滞"算而不是按总时长算：上游响应可能很大，慢但一直有数据的下载要让它读完。
 
 use async_trait::async_trait;
 use std::time::Duration;
@@ -52,7 +52,7 @@ fn error_chain(e: &reqwest::Error) -> String {
 }
 
 /// 从源 URL 推导 Referer（scheme://host[:port]/）。
-/// kyoa.de 已对 data.js 开启防盗链：缺 Referer 一律 403，故请求需带上；
+/// kyoa.de 已对数据文件和接口开启防盗链：缺 Referer 一律 403，故请求需带上；
 /// 镜像/自建源同理从其自身地址推导。
 fn referer_for(url: &str) -> Option<String> {
     let parsed = reqwest::Url::parse(url).ok()?;
@@ -94,7 +94,7 @@ impl SourceProvider for KyoaProvider {
                         &request.user_agent
                     },
                 )
-                .header("Accept", "application/javascript, text/javascript, */*;q=0.8");
+                .header("Accept", "application/json, application/javascript, text/javascript, */*;q=0.8");
             if let Some(referer) = referer_for(url) {
                 builder = builder.header("Referer", referer);
             }
@@ -212,8 +212,9 @@ fn parse_err<T>(msg: impl Into<String>) -> Result<T, SourceError> {
     Err(SourceError::Parse(msg.into()))
 }
 
-/// data.js 文本 → payload JSON。
-/// 支持三种形态：`window.DATA = {...};` 前缀、纯 JSON、以及 `{` 之前的杂前缀。
+/// 文本 → payload JSON，统一成旧文件的形态（顶层 `vendors` / `history`，系列键等于系列名）。
+/// 输入支持三种：`window.DATA = {...};` 前缀、纯 JSON、`{` 之前的杂前缀。
+/// 数据支持两种：顶层带 `vendors`（旧文件），或顶层带 `data.vendors`（网站接口 `/api/catalog`）。
 fn parse_payload(text: &str) -> Result<serde_json::Value, SourceError> {
     let text = text.trim_start_matches('\u{feff}').trim();
     if text.is_empty() {
@@ -227,12 +228,6 @@ fn parse_payload(text: &str) -> Result<serde_json::Value, SourceError> {
             None => return parse_err("window.DATA 后缺少 ="),
         }
     } else {
-        // 纯 JSON 直接试
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(text)
-            && v.is_object()
-        {
-            return Ok(v);
-        }
         match text.find('{') {
             Some(start) => &text[start..],
             None => return parse_err("未找到 window.DATA JSON 对象"),
@@ -246,10 +241,42 @@ fn parse_payload(text: &str) -> Result<serde_json::Value, SourceError> {
         Some(Err(e)) => return parse_err(format!("JSON 解析失败：{e}")),
         None => return parse_err("JSON 解析失败：空内容"),
     };
-    if !value.as_object().is_some_and(|o| o.contains_key("vendors")) {
-        return parse_err("数据结构异常：缺少 vendors 字段");
+    unwrap_payload(value)
+}
+
+/// 两种数据形态统一成旧文件的结构：顶层带 `vendors` 原样返回；
+/// 顶层带 `data.vendors`（网站接口）则拆掉外层包装、把系列键换回系列名；都不是按结构错误报
+fn unwrap_payload(mut value: serde_json::Value) -> Result<serde_json::Value, SourceError> {
+    if value.get("vendors").is_some() {
+        return Ok(value);
     }
-    Ok(value)
+    let data = value
+        .get_mut("data")
+        .filter(|d| d.is_object() && d.get("vendors").is_some())
+        .ok_or_else(|| SourceError::Parse("数据结构异常：缺少 vendors 字段".into()))?;
+    let mut data = data.take();
+    if let Some(map) = data.as_object_mut() {
+        rekey_series(map);
+    }
+    Ok(data)
+}
+
+/// 接口形态里系列的 `key` 是哈希，换回系列名，与旧文件（及本地库的身份）一致；没有系列名置空，由归一化回落
+fn rekey_series(data: &mut serde_json::Map<String, serde_json::Value>) {
+    for series in data
+        .get_mut("vendors")
+        .and_then(|v| v.as_array_mut())
+        .into_iter()
+        .flatten()
+        .filter_map(|vendor| vendor.get_mut("series"))
+        .filter_map(|series| series.as_array_mut())
+        .flatten()
+    {
+        let name = series.get("name").cloned().unwrap_or(serde_json::Value::Null);
+        if let Some(map) = series.as_object_mut() {
+            map.insert("key".to_string(), name);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -279,6 +306,78 @@ mod tests {
         assert!(parse_payload(text).is_ok());
     }
 
+    /// 网站接口的返回：外层包装 + 两个同名系列（键是哈希）
+    const CATALOG: &str = r#"{"data":{"vendors":[{"key":"evoxt","name":"Evoxt","series":[
+        {"key":"532b9dfaec4a668ccaac","name":"Standard","region":"加拿大","products":[{"name":"VM-1","region":"加拿大"}]},
+        {"key":"a5e0cdd049eba876a33b","name":"Standard","region":"波兰","products":[{"name":"VM-1","region":"波兰"}]}]}],
+        "history":[{"time":"2026-12-25 18:37","name":"云悠 美国 洛杉矶 C.Std.T Basic","price":"¥19.99","buy_url":"https://example.com/buy"}]},
+        "fxRates":{"USD":6.6887},"revision":655,"sync":{"checkedAt":"2026-12-25T10:43:54.380975+00:00","mode":"live"},
+        "updatedAt":"2026-12-25T07:25:44.779331+00:00"}"#;
+
+    /// 同一份数据的旧文件形态：两个地区并成一个系列
+    const DATA_JS: &str = r#"{"vendors":[{"key":"evoxt","name":"Evoxt","series":[
+        {"key":"Standard","name":"Standard","region":"加拿大","products":[
+            {"name":"VM-1","region":"加拿大"},{"name":"VM-1","region":"波兰"}]}]}],"history":[
+        {"time":"2026-12-25 18:37","name":"云悠 美国 洛杉矶 C.Std.T Basic","price":"¥19.99","buy_url":"https://example.com/buy"}]}"#;
+
+    /// 解析结果里的身份集合（排序后）与地区清单
+    fn identities(value: &serde_json::Value) -> (Vec<(String, String, String)>, Vec<String>) {
+        let mut ids = Vec::new();
+        let mut regions = Vec::new();
+        for vendor in value["vendors"].as_array().unwrap() {
+            for series in vendor["series"].as_array().unwrap() {
+                for product in series["products"].as_array().unwrap() {
+                    let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+                    ids.push((text(&vendor["key"]), text(&series["key"]), text(&product["name"])));
+                    regions.push(text(&product["region"]));
+                }
+            }
+        }
+        ids.sort();
+        (ids, regions)
+    }
+
+    #[test]
+    fn parse_catalog_envelope_unwraps_data_and_rekeys_series() {
+        let value = parse_payload(CATALOG).unwrap();
+        // 外层包装拆掉：补货动态在顶层，接口多出来的键不带出来
+        assert!(value.get("data").is_none());
+        assert!(value.get("sync").is_none());
+        assert_eq!(value["history"].as_array().unwrap().len(), 1);
+        let keys: Vec<&str> = value["vendors"][0]["series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(keys, ["Standard", "Standard"]);
+    }
+
+    /// 同一份数据的两种形态，解析后的身份集合与地区清单完全相同
+    #[test]
+    fn catalog_and_data_js_forms_yield_same_identities() {
+        let catalog = identities(&parse_payload(CATALOG).unwrap());
+        let data_js = identities(&parse_payload(DATA_JS).unwrap());
+        assert_eq!(catalog, data_js);
+    }
+
+    /// 三种输入（纯 JSON、window.DATA 前缀、杂前缀）对接口数据的结论一致
+    #[test]
+    fn parse_catalog_envelope_in_all_input_forms() {
+        let plain = parse_payload(CATALOG).unwrap();
+        assert_eq!(plain, parse_payload(&format!("window.DATA = {CATALOG};")).unwrap());
+        assert_eq!(plain, parse_payload(&format!("var x = 1;\n{CATALOG}")).unwrap());
+    }
+
+    /// 系列名缺失：系列键为空，归一化回落到"默认"系列，商品不丢
+    #[test]
+    fn parse_catalog_series_without_name_falls_back_in_normalize() {
+        let text = r#"{"data":{"vendors":[{"key":"v","series":[{"key":"k","products":[{"name":"VM-1"}]}]}]}}"#;
+        let snapshot = crate::monitor::normalize::normalize(&parse_payload(text).unwrap());
+        assert_eq!(snapshot.products.len(), 1);
+        assert_eq!(snapshot.products[0].series_key, "默认");
+    }
+
     #[test]
     fn parse_rejects_bad_input() {
         assert!(matches!(parse_payload(""), Err(SourceError::Parse(_))));
@@ -293,6 +392,15 @@ mod tests {
             parse_payload(r#"window.DATA = {"vendors":[};"#),
             Err(SourceError::Parse(_))
         ));
+        // 两种形态都不是的 JSON：按结构错误报，不再原样放行
+        assert!(matches!(parse_payload(r#"{"foo":1}"#), Err(SourceError::Parse(_))));
+        assert!(matches!(parse_payload(r#"{"data":{"foo":1}}"#), Err(SourceError::Parse(_))));
+        assert!(matches!(parse_payload(r#"{"data":[1]}"#), Err(SourceError::Parse(_))));
+        assert!(matches!(parse_payload(r#"[1, {"a": 1}]"#), Err(SourceError::Parse(_))));
+        assert_eq!(
+            parse_payload(r#"{"foo":1}"#).unwrap_err().to_string(),
+            "解析失败: 数据结构异常：缺少 vendors 字段"
+        );
     }
 
     #[test]
@@ -508,6 +616,7 @@ mod tests {
             .unwrap();
         let raw = requests.lock().unwrap()[0].clone();
         assert!(raw.contains("accept-encoding: gzip"), "请求应声明支持 gzip：{raw}");
+        assert!(raw.contains("accept: application/json"), "请求应声明要 JSON：{raw}");
         match outcome {
             FetchOutcome::Modified { text, .. } => assert_eq!(text, BODY),
             _ => panic!("应为 Modified"),
