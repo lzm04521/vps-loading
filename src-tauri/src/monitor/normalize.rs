@@ -20,6 +20,8 @@ pub struct SeriesDraft {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProductDraft {
+    /// 上游给的商品编号；上游没给时按商家、系列、商品名、地区拼（见 `synthetic_source_id`）
+    pub source_id: String,
     pub vendor_key: String,
     pub series_key: String,
     pub series_name: String,
@@ -206,7 +208,12 @@ pub fn normalize(data: &serde_json::Value) -> Snapshot {
                     if r.is_empty() { region.clone() } else { r }
                 };
                 let spec = product.get("spec").filter(|v| v.is_object()).cloned().unwrap_or_else(|| serde_json::json!({}));
+                let source_id = match product.get("id").and_then(|v| v.as_str()).map(str::trim) {
+                    Some(id) if !id.is_empty() => id.to_string(),
+                    _ => synthetic_source_id(&vendor_key, &series_key, &name, &region),
+                };
                 let item = ProductDraft {
+                    source_id,
                     vendor_key: vendor_key.clone(),
                     series_key: series_key.clone(),
                     series_name: series_name.clone(),
@@ -262,6 +269,18 @@ pub fn normalize(data: &serde_json::Value) -> Snapshot {
     snapshot
 }
 
+/// 没有上游编号时按商家、系列、商品名、地区拼一个：每项前面带自己的长度，不用分隔符也不会撞。
+/// 不含购买链接——链接里的推广参数常变，放进去会让改个链接就变新品
+pub fn synthetic_source_id(vendor_key: &str, series_key: &str, name: &str, region: &str) -> String {
+    format!(
+        "syn:{}{vendor_key}{}{series_key}{}{name}{}{region}",
+        vendor_key.len(),
+        series_key.len(),
+        name.len(),
+        region.len()
+    )
+}
+
 /// 跨模块测试共用的夹具
 #[cfg(test)]
 pub(crate) mod test_util {
@@ -269,6 +288,7 @@ pub(crate) mod test_util {
 
     pub fn sample_product_draft() -> ProductDraft {
         ProductDraft {
+            source_id: "vultr-default-tokyo-1c1g".into(),
             vendor_key: "vultr".into(),
             series_key: "默认".into(),
             series_name: "默认".into(),
@@ -396,6 +416,51 @@ mod tests {
         assert_eq!(snapshot.products.len(), 2);
         let regions: Vec<&str> = snapshot.products.iter().map(|p| p.region.as_str()).collect();
         assert_eq!(regions, ["纽约", "东京"]);
+    }
+
+    /// 上游给了编号就用上游的（首尾空白去掉）
+    #[test]
+    fn normalize_keeps_upstream_id_as_source_id() {
+        let payload = serde_json::json!({
+            "vendors": [{"key": "yunyoo", "name": "云悠", "series": [
+                {"key": "默认", "name": "默认", "products": [
+                    {"name": "A", "id": "yunyoo-jp-tcvm-basic"},
+                    {"name": "B", "id": "  padded  "}]}]}],
+            "history": []
+        });
+        let snapshot = normalize(&payload);
+        let ids: Vec<&str> = snapshot.products.iter().map(|p| p.source_id.as_str()).collect();
+        assert_eq!(ids, ["yunyoo-jp-tcvm-basic", "padded"]);
+    }
+
+    /// 上游没给编号（没有这一项、空串、null）就按商家、系列、商品名、地区拼：
+    /// 地区不同编号不同；同地区同名的两款是同一个编号（购买链接不参与）
+    #[test]
+    fn normalize_synthesizes_source_id_when_id_missing() {
+        let payload = serde_json::json!({
+            "vendors": [{"key": "evoxt", "name": "Evoxt", "series": [
+                {"key": "Standard", "name": "Standard", "products": [
+                    {"name": "VM-1", "region": "A"},
+                    {"name": "VM-1", "region": "A", "id": ""},
+                    {"name": "VM-1", "region": "B", "id": null},
+                    {"name": "VM-1", "region": "A", "buy_url": "https://other"}]}]}],
+            "history": []
+        });
+        let snapshot = normalize(&payload);
+        let ids: Vec<&str> = snapshot.products.iter().map(|p| p.source_id.as_str()).collect();
+        assert!(ids.iter().all(|id| id.starts_with("syn:")));
+        assert_eq!(ids[0], ids[1]);
+        assert_eq!(ids[0], ids[3]);
+        assert_ne!(ids[0], ids[2]);
+    }
+
+    /// 拼编号时每项前面带自己的长度：内容挪到相邻字段也不会撞成同一个编号
+    #[test]
+    fn synthetic_source_id_cannot_collide_across_fields() {
+        assert_ne!(
+            synthetic_source_id("ab", "c", "d", "e"),
+            synthetic_source_id("a", "bc", "d", "e")
+        );
     }
 
     #[test]

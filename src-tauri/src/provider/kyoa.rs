@@ -301,6 +301,15 @@ mod tests {
         assert!(parse_payload(noisy).is_ok());
     }
 
+    /// 接口形态里商品自带的编号要穿过解析、进到归一化结果里
+    #[test]
+    fn parse_catalog_keeps_product_id_for_normalize() {
+        let text = r#"{"data":{"vendors":[{"key":"v","name":"V","series":[{"key":"s","name":"S","products":[
+            {"id":"x-1","name":"A","region":"东京","buy_url":"https://x","price_usd":5.0,"status":true}]}]}],"history":[]}}"#;
+        let snapshot = crate::monitor::normalize::normalize(&parse_payload(text).unwrap());
+        assert_eq!(snapshot.products[0].source_id, "x-1");
+    }
+
     #[test]
     fn parse_bom_stripped() {
         let text = "\u{feff}window.DATA={\"vendors\":[]};";
