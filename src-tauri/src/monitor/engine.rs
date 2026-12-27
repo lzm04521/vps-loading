@@ -416,7 +416,9 @@ fn sort_key(p: &normalize::ProductDraft) -> (String, String, String, String) {
     )
 }
 
-/// 排序键打平时的次级比较键：除身份与排序键前三项外，所有会写进 products 的字段（顺序同 update_product）
+/// 排序键打平时的次级比较键：除身份与排序键前三项外，所有会写进 products 的字段。
+/// 字段顺序决定平局时选谁（库存状态排最后、"0" 在前，即只差库存时选售罄那款），调整顺序会改变选取结果；
+/// 以后给 products 新增落库字段时要同步这里
 fn stored_fingerprint(p: &normalize::ProductDraft) -> String {
     [
         p.series_name.clone(),
@@ -661,7 +663,8 @@ mod tests {
     }
 
     /// 组内选取：唯一取它；有库中记录时延续地区与购买链接都相同的那款；
-    /// 购买链接变了但地区唯一仍取它；都对不上或新商品按（购买链接, 地区, 价格）取最小。与输入顺序无关
+    /// 购买链接变了但地区唯一仍取它；都对不上或新商品按（购买链接, 地区, 价格）取最小，
+    /// 三项都相同再比落库内容的指纹。与输入顺序无关
     #[test]
     fn pick_candidate_rules() {
         let tokyo = draft("东京", "https://b.example/buy");
