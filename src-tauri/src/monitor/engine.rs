@@ -405,9 +405,36 @@ fn group_by_identity(
     groups
 }
 
-/// 固定顺序的排序键
-fn sort_key(p: &normalize::ProductDraft) -> (String, String, String) {
-    (p.buy_url.clone(), p.region.clone(), p.price.clone())
+/// 固定顺序的排序键：先比（购买链接, 地区, 价格文本），三项都相同再比落库内容的指纹。
+/// 这样选取不依赖上游顺序；连指纹都相同则两款落库内容一致，取哪个都一样
+fn sort_key(p: &normalize::ProductDraft) -> (String, String, String, String) {
+    (
+        p.buy_url.clone(),
+        p.region.clone(),
+        p.price.clone(),
+        stored_fingerprint(p),
+    )
+}
+
+/// 排序键打平时的次级比较键：除身份与排序键前三项外，所有会写进 products 的字段（顺序同 update_product）
+fn stored_fingerprint(p: &normalize::ProductDraft) -> String {
+    [
+        p.series_name.clone(),
+        format!("{:?}", p.price_usd),
+        p.region_cn.clone(),
+        p.region_flag.clone(),
+        p.unit.clone(),
+        p.spec_json.clone(),
+        p.route.clone(),
+        p.ip_attr.clone(),
+        p.promo.clone(),
+        p.promo_exp.clone(),
+        p.blog_url.clone(),
+        p.buy_mode.clone(),
+        p.order_text.clone(),
+        p.status.to_string(),
+    ]
+    .join("\u{1f}")
 }
 
 /// 同名商品只落库一款。组里唯一 → 它；库里已有这条记录 → 地区和购买链接都相同的那款，
@@ -645,6 +672,45 @@ mod tests {
             assert_eq!(pick_candidate(&cands[..], Some(&stored("大阪", "https://new.example/buy"))).region, "大阪");
             assert_eq!(pick_candidate(&cands[..], Some(&stored("名古屋", "https://n.example/buy"))).region, "大阪");
             assert_eq!(pick_candidate(&cands[..], None).region, "大阪");
+        }
+    }
+
+    /// 排序键三项（购买链接、地区、价格文本）全打平时也不能靠上游顺序定：
+    /// 两款只差库存状态，调换输入顺序选中的必须是同一款
+    #[test]
+    fn pick_candidate_breaks_sort_key_ties_without_input_order() {
+        let mut in_stock = draft("东京", "https://same.example/buy");
+        let mut sold_out = draft("东京", "https://same.example/buy");
+        in_stock.status = 1;
+        sold_out.status = 0;
+        let forward = pick_candidate(&[&in_stock, &sold_out][..], None);
+        let backward = pick_candidate(&[&sold_out, &in_stock][..], None);
+        assert_eq!((forward.status, backward.status), (0, 0));
+    }
+
+    /// 打平后的次级比较覆盖全部会落库的字段：只差任何一个字段的两款，排序键都不相等
+    #[test]
+    fn sort_key_distinguishes_every_stored_field() {
+        let setters: &[fn(&mut normalize::ProductDraft)] = &[
+            |p| p.series_name = "x".into(),
+            |p| p.price_usd = Some(6.0),
+            |p| p.region_cn = "x".into(),
+            |p| p.region_flag = "x".into(),
+            |p| p.unit = "x".into(),
+            |p| p.spec_json = "{}".into(),
+            |p| p.route = "x".into(),
+            |p| p.ip_attr = "x".into(),
+            |p| p.promo = "x".into(),
+            |p| p.promo_exp = "x".into(),
+            |p| p.buy_mode = "x".into(),
+            |p| p.blog_url = "x".into(),
+            |p| p.order_text = "x".into(),
+            |p| p.status = 0,
+        ];
+        for set in setters {
+            let mut variant = sample_product_draft();
+            set(&mut variant);
+            assert_ne!(sort_key(&sample_product_draft()), sort_key(&variant));
         }
     }
 
