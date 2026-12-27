@@ -7,6 +7,7 @@ pub mod provider;
 pub mod secrets;
 pub mod store;
 
+use std::path::Path;
 use std::sync::Arc;
 
 use tauri::Manager;
@@ -48,10 +49,16 @@ pub fn run() {
                 ConfigStore::load_from(config_dir.join("config.json"))
                     .map_err(|e| format!("加载配置失败: {e}"))?,
             );
-            let db = Arc::new(
-                Database::open(&config_dir.join("monitor.db"))
-                    .map_err(|e| format!("初始化数据库失败: {e}"))?,
-            );
+            // 打不开或升级失败：弹窗说明后退出，不带着旧结构继续跑（托盘、采集都不初始化）
+            let db_path = config_dir.join("monitor.db");
+            let db = match Database::open(&db_path) {
+                Ok(db) => db,
+                Err(e) => {
+                    show_startup_error(&handle, startup_error_text(&db_path, &e));
+                    return Ok(());
+                }
+            };
+            let db = Arc::new(db);
 
             let log_dir = handle.path().app_log_dir().expect("无法确定日志目录");
             let log_level = config.read().settings.log_level.clone();
@@ -153,6 +160,25 @@ pub fn run() {
         .expect("error while running tauri application");
 }
 
+/// 启动失败对话框的正文。打开库失败不一定是升级引起的（比如文件损坏），所以不把话说死
+fn startup_error_text(db_path: &Path, err: &str) -> String {
+    format!(
+        "本地数据打不开或升级失败，应用无法启动。\n\n原因：\n{err}\n\n升级前的数据库备份（如已生成）在：\n{}\n\n请保留数据目录里的全部文件，并把这个窗口的内容反馈给开发者。",
+        store::backup_path_for(db_path).display()
+    )
+}
+
+/// 启动失败时弹系统对话框，用户点掉后退出。
+/// 用不等待的方式：对话框插件会把对话框派回主线程的事件循环，在这里等它关掉会互相卡死
+fn show_startup_error(app: &tauri::AppHandle, text: String) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+    app.dialog()
+        .message(text)
+        .title("VPS 库存监控")
+        .kind(MessageDialogKind::Error)
+        .show(|_| std::process::exit(1));
+}
+
 /// 显示（并聚焦）主窗口——托盘菜单/左键点击/二次启动共用
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
@@ -218,8 +244,20 @@ pub fn open_in_explorer(dir: &std::path::Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn scaffold_ok() {
         assert_eq!(1 + 1, 2);
+    }
+
+    /// 启动失败对话框要说清原因和备份在哪
+    #[test]
+    fn startup_error_text_mentions_reason_and_backup() {
+        let db_path = std::path::Path::new(r"C:\Users\me\AppData\Roaming\com.vpsmonitor.app\monitor.db");
+        let text = startup_error_text(db_path, "重建商品表失败: 磁盘已满");
+        assert!(text.contains("应用无法启动"), "{text}");
+        assert!(text.contains("重建商品表失败: 磁盘已满"), "{text}");
+        assert!(text.contains("monitor.db.bak"), "{text}");
     }
 }

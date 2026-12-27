@@ -179,7 +179,8 @@ impl Database {
             conn: Mutex::new(conn),
         };
         // 顺序固定：先升级、再建表——建表语句假定 products 已是新结构
-        migrate::upgrade(&db).map_err(|e| format!("升级数据库失败: {e}"))?;
+        migrate::upgrade(&db, migrate::Backup::IfMigrating)
+            .map_err(|e| format!("升级数据库失败: {e}"))?;
         db.init_schema().map_err(|e| format!("初始化数据库失败: {e}"))?;
         Ok(db)
     }
@@ -233,9 +234,62 @@ impl Database {
         Ok(out)
     }
 
+    /// 库文件的备份路径
+    pub fn bak_path(&self) -> PathBuf {
+        backup_path_for(&self.path)
+    }
+
+    /// 备份整个库文件（已有则覆盖）。先把日志并回主文件，备份才是完整的；
+    /// 有别的连接占着读时并不完，按失败处理
+    pub fn backup_to_bak(&self) -> Result<(), String> {
+        let busy: i64 = self
+            .with_conn(|c| c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0)))
+            .map_err(|e| format!("并回数据库日志失败: {e}"))?;
+        if busy != 0 {
+            return Err("数据库正被占用，日志没能并回，备份取消".into());
+        }
+        fs::copy(&self.path, self.bak_path()).map_err(|e| format!("备份数据库文件失败: {e}"))?;
+        Ok(())
+    }
+
+    /// 用备份覆盖回库文件（导入的旧库升级失败时用）
+    pub fn restore_from_bak(&self) -> Result<(), String> {
+        {
+            let mut conn = self.lock_conn();
+            *conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        }
+        fs::copy(self.bak_path(), &self.path).map_err(|e| format!("恢复数据库备份失败: {e}"))?;
+        let name = self.path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        for suffix in ["-wal", "-shm"] {
+            let _ = fs::remove_file(self.path.with_file_name(format!("{name}{suffix}")));
+        }
+        {
+            let mut conn = self.lock_conn();
+            *conn = Self::open_conn(&self.path).map_err(|e| format!("重开数据库失败: {e}"))?;
+        }
+        self.init_schema().map_err(|e| format!("重建 schema 失败: {e}"))
+    }
+
     /// 用旧版数据目录里的 monitor.db 替换当前库（legacy_import 用）。
-    /// 先把连接切到内存库以释放文件句柄，再复制（含 -wal/-shm），最后重开并重建 schema。
+    /// 覆盖前先把当前的库备份下来；导入的旧库可能还是老结构，升级失败就把备份恢复回去
     pub fn replace_with(&self, src_db: &Path) -> Result<(), String> {
+        self.backup_to_bak()?;
+        self.swap_file(src_db)?;
+        if let Err(e) = migrate::upgrade(self, migrate::Backup::Skip) {
+            return Err(match self.restore_from_bak() {
+                Ok(()) => format!("导入的旧数据库升级失败，已恢复原来的数据库: {e}"),
+                Err(r) => format!(
+                    "导入的旧数据库升级失败，恢复原数据库也失败: {e}；{r}。请手动把 {} 改名回 {}",
+                    self.bak_path().display(),
+                    self.path.display()
+                ),
+            });
+        }
+        self.init_schema().map_err(|e| format!("重建 schema 失败: {e}"))
+    }
+
+    /// 把连接切到内存库以释放文件句柄，复制过来（含 -wal/-shm），重开连接
+    fn swap_file(&self, src_db: &Path) -> Result<(), String> {
         {
             let mut conn = self.lock_conn();
             *conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
@@ -263,10 +317,14 @@ impl Database {
             let mut conn = self.lock_conn();
             *conn = Self::open_conn(&self.path).map_err(|e| format!("重开数据库失败: {e}"))?;
         }
-        // 导入进来的可能是老版本的库：同样先升级再建表
-        migrate::upgrade(self).map_err(|e| format!("升级导入的数据库失败: {e}"))?;
-        self.init_schema().map_err(|e| format!("重建 schema 失败: {e}"))
+        Ok(())
     }
+}
+
+/// 库文件的备份路径：monitor.db → monitor.db.bak
+pub fn backup_path_for(db_path: &Path) -> PathBuf {
+    let name = db_path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    db_path.with_file_name(format!("{name}.bak"))
 }
 
 #[cfg(test)]

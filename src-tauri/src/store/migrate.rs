@@ -10,10 +10,22 @@ const LEGACY_COLUMNS: &str = "id, vendor_key, series_key, series_name, name, pri
      region, region_cn, region_flag, unit, spec_json, route, ip_attr, promo, promo_exp, \
      buy_url, buy_mode, blog_url, order_text, status, active, first_seen, last_seen, last_change";
 
+/// 升级前要不要留一份库文件备份
+#[derive(Clone, Copy, PartialEq)]
+pub enum Backup {
+    /// 需要升级时先备份（应用启动）
+    IfMigrating,
+    /// 不备份（导入旧库的路径：覆盖前已经备份过一次，这里再备份会把那份盖掉）
+    Skip,
+}
+
 /// 需要时升级（products 表存在且没有 source_id 列）。返回这次是否做了升级
-pub fn upgrade(db: &Database) -> Result<bool, String> {
+pub fn upgrade(db: &Database, backup: Backup) -> Result<bool, String> {
     if !db.with_conn(needs_upgrade).map_err(|e| format!("检查数据库结构失败: {e}"))? {
         return Ok(false);
+    }
+    if backup == Backup::IfMigrating {
+        db.backup_to_bak()?;
     }
     db.with_tx(rebuild).map_err(|e| format!("重建商品表失败: {e}"))?;
     tracing::info!("数据库已升级：商品改按上游编号区分");
@@ -90,7 +102,7 @@ mod tests {
     use crate::model::EventType;
     use crate::monitor::diff::EventDraft;
     use crate::monitor::normalize::test_util::sample_product_draft;
-    use crate::store::{catalog, events};
+    use crate::store::{backup_path_for, catalog, events};
     use rusqlite::params;
     use std::path::{Path, PathBuf};
 
@@ -352,5 +364,164 @@ mod tests {
         assert!(create_sql.contains("UNIQUE (source_id)"), "{create_sql}");
         assert!(!create_sql.contains("UNIQUE (vendor_key, series_key, name)"), "{create_sql}");
         assert_eq!(columns[1], "source_id");
+    }
+
+    fn has_source_id_column(conn: &Connection) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('products') WHERE name = 'source_id'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// 现在版本的库里的一款商品（新结构）
+    fn current_db(dir: &Path) -> (PathBuf, Database) {
+        let path = dir.join("monitor.db");
+        let db = Database::open(&path).unwrap();
+        let mut current = sample_product_draft();
+        current.name = "现库商品".into();
+        current.source_id = "current-1".into();
+        db.with_tx(|tx| {
+            catalog::upsert_vendor(tx, "vultr", "Vultr", "")?;
+            catalog::upsert_series(tx, "vultr", "默认", "默认", "东京")?;
+            catalog::insert_product(tx, &current, "2026-01-01T00:00:00+00:00")?;
+            Ok(())
+        })
+        .unwrap();
+        (path, db)
+    }
+
+    /// 升级前先备份：备份里是升级前的那份
+    #[test]
+    fn upgrade_writes_backup_before_touching_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, before, _) = legacy_db(dir.path());
+
+        Database::open(&path).unwrap();
+
+        let bak = backup_path_for(&path);
+        assert!(bak.exists());
+        let raw = Connection::open(&bak).unwrap();
+        assert_eq!(has_source_id_column(&raw), 0);
+        assert_eq!(dump_products(&raw), before);
+    }
+
+    /// 升级那一刻数据还留在数据库日志里没并回主文件：备份也必须是完整的
+    #[test]
+    fn backup_contains_data_still_in_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, before, _) = legacy_db(dir.path());
+        // 另一个连接保持打开，往旧结构的表里再写一行：这行只在日志文件里
+        let holder = Connection::open(&path).unwrap();
+        holder
+            .execute(
+                "INSERT INTO products(id, vendor_key, series_key, series_name, name, first_seen, last_seen)
+                 VALUES(99, 'x', 'y', 'Y', '只在日志里', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                [],
+            )
+            .unwrap();
+
+        let db = Database::open(&path).unwrap();
+
+        let raw = Connection::open(backup_path_for(&path)).unwrap();
+        assert_eq!(dump_products(&raw).len(), before.len() + 1);
+        assert_eq!(db.product_rows().unwrap().len(), before.len() + 1);
+    }
+
+    /// 备份做不成就不升级，库原样
+    #[test]
+    fn backup_failure_aborts_upgrade_and_leaves_db_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, before, _) = legacy_db(dir.path());
+        // 备份的位置被一个同名目录占着，复制必然失败
+        let bak = backup_path_for(&path);
+        std::fs::create_dir(&bak).unwrap();
+
+        let err = match Database::open(&path) {
+            Err(e) => e,
+            Ok(_) => panic!("备份失败时不应继续升级"),
+        };
+        assert!(err.contains("备份"), "{err}");
+
+        let raw = Connection::open(&path).unwrap();
+        assert_eq!(has_source_id_column(&raw), 0);
+        assert_eq!(dump_products(&raw), before);
+        drop(raw);
+        std::fs::remove_dir(&bak).unwrap();
+    }
+
+    /// 没有要升级的就不留备份
+    #[test]
+    fn nothing_to_migrate_leaves_no_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("monitor.db");
+        drop(Database::open(&path).unwrap());
+
+        let db = Database::open(&path).unwrap();
+
+        assert!(!backup_path_for(&path).exists());
+        drop(db);
+    }
+
+    /// 导入旧库：覆盖之前先把当前的库备份下来，导入的旧库同样走升级
+    #[test]
+    fn replace_with_backs_up_current_db_then_upgrades_import() {
+        let cur_dir = tempfile::tempdir().unwrap();
+        let (path, db) = current_db(cur_dir.path());
+        let old_dir = tempfile::tempdir().unwrap();
+        let (src, _, _) = legacy_db(old_dir.path());
+
+        db.replace_with(&src).unwrap();
+
+        let rows = db.product_rows().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|r| r.source_id.starts_with("legacy:")));
+        assert_eq!(db.meta_get("watch_at_upgrade").unwrap().as_deref(), Some("[2]"));
+        assert_eq!(db.meta_get("identity_settled").unwrap().as_deref(), Some("0"));
+        // 本地编号接着导入进来的最大编号往下编
+        let new_id = db
+            .with_tx(|tx| catalog::insert_product(tx, &sample_product_draft(), "2026-02-01T00:00:00+00:00"))
+            .unwrap();
+        assert_eq!(new_id, 4);
+
+        // 备份里是导入前的那份（新结构、现库商品）
+        let raw = Connection::open(backup_path_for(&path)).unwrap();
+        assert_eq!(has_source_id_column(&raw), 1);
+        let mut stmt = raw.prepare("SELECT name FROM products").unwrap();
+        let names: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(names, ["现库商品"]);
+    }
+
+    /// 导入的旧库升级失败：当前库被恢复成导入前的样子
+    #[test]
+    fn replace_with_restores_backup_when_upgrade_fails() {
+        let cur_dir = tempfile::tempdir().unwrap();
+        let (_path, db) = current_db(cur_dir.path());
+        let old_dir = tempfile::tempdir().unwrap();
+        let (src, _, _) = legacy_db(old_dir.path());
+        // 旧库里已经有一张叫 products_new 的表，重建商品表的第一条语句就会失败
+        let raw = Connection::open(&src).unwrap();
+        raw.execute_batch("CREATE TABLE products_new (x);").unwrap();
+        drop(raw);
+
+        let err = db.replace_with(&src).unwrap_err();
+        assert!(err.contains("升级失败"), "{err}");
+
+        let rows = db.product_rows().unwrap();
+        assert_eq!(rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["现库商品"]);
+        let tables: Vec<String> = db
+            .with_conn(|c| {
+                let mut stmt = c.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?;
+                let rows = stmt.query_map([], |r| r.get(0))?;
+                rows.collect()
+            })
+            .unwrap();
+        assert!(!tables.contains(&"products_new".to_string()), "{tables:?}");
+        assert_eq!(db.active_product_count().unwrap(), 1);
     }
 }
