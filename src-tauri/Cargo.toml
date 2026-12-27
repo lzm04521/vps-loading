@@ -25,7 +25,7 @@ tauri-plugin-notification = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full", "test-util"] }
-# gzip：data.js 有十几 MB 且 86% 是重复的 base64 图标，上游支持 gzip（约压到 4.3MB）
+# gzip：上游支持压缩传输——数据接口 1.15MB 约压到 0.21MB，旧的 data.js 十几 MB 约压到 4.3MB
 reqwest = { version = "0.12", features = ["json", "gzip"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 keyring = { version = "3", features = ["windows-native"] }

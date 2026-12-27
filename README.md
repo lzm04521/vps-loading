@@ -1,6 +1,6 @@
 # VPS 库存监控（VPS Monitor）
 
-基于 [kyoa.de](https://kyoa.de) 公开数据做的本地 VPS 库存监控桌面应用：定时拉取源站发布的 `data.js`，与本地 SQLite 快照逐条对比，记录补货、售罄和价格变化，并按自定义规则发送告警。
+基于 [kyoa.de](https://kyoa.de) 公开数据做的本地 VPS 库存监控桌面应用：定时读取源站网站的数据接口 `/api/catalog`，与本地 SQLite 快照逐条对比，记录补货、售罄和价格变化，并按自定义规则发送告警。
 
 技术形态为 **Tauri 2 混合桌面应用**：Rust 主进程承载全部业务（采集 / 存储 / 告警），React WebView 做展示层，NSIS 安装包分发。
 
@@ -83,5 +83,5 @@ git push --tags   # 触发 .github/workflows/ci.yml 的 release job，出 NSIS �
 
 ## 数据说明
 
-- 数据源：kyoa.de 公开发布的 `data.js`，采集默认间隔 180 秒（可调，最小 60）。
+- 数据源：kyoa.de 网站使用的数据接口 `https://kyoa.de/api/catalog`（gzip 后约 0.21MB；旧的 `data.js` 地址仍可用），采集默认间隔 180 秒（可调，最小 60）。
 - 本地 SQLite 十张表：主数据（vendors/series/products）、事件（events）、采集日志（polls）、源站动态（source_history）、规则（rules）、关注（watchlist）、告警记录（alerts）、游标（meta）。

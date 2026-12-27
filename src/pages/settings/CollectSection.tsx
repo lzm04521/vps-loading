@@ -64,7 +64,7 @@ export function CollectSection({
             },
           ]}
         >
-          <Input placeholder="https://kyoa.de/data.js" />
+          <Input placeholder="https://kyoa.de/api/catalog" />
         </Form.Item>
         <Form.Item
           name="pollIntervalSeconds"
