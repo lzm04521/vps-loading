@@ -15,9 +15,6 @@ use crate::store::derive::{
     DeriveInput, Derived, REGION_CODES, derive, route_matches, scene_matches,
 };
 
-/// 商品身份：(商家键, 系列键, 商品名)
-pub type ProductKey = (String, String, String);
-
 /// products 的精简行（采集认商品、比库存和价格用）
 #[derive(Debug, Clone)]
 pub struct ProductRow {

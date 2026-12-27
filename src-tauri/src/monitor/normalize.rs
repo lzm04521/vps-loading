@@ -133,7 +133,7 @@ fn beijing_to_utc(time_text: &str) -> Option<String> {
 }
 
 /// payload JSON → 领域快照。同商家、同系列、同商品名的多款商品全部保留
-/// （如 Evoxt Standard 在 15 个地区的 VM-1），留哪一条由采集引擎按库中已有记录决定。
+/// （如 Evoxt Standard 在 15 个地区的 VM-1），各自是一条记录，按上游编号区分。
 pub fn normalize(data: &serde_json::Value) -> Snapshot {
     let mut snapshot = Snapshot::default();
 
@@ -403,7 +403,7 @@ mod tests {
         assert_eq!(h.fingerprint.len(), 40);
     }
 
-    /// 同商家、同系列、同商品名的多款商品全部保留，留哪一条由采集引擎决定
+    /// 同商家、同系列、同商品名的多款商品全部保留，各自带自己的编号
     #[test]
     fn normalize_keeps_same_name_products() {
         let payload = serde_json::json!({
