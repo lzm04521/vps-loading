@@ -437,7 +437,7 @@ fn triple_key(vendor_key: &str, series_key: &str, name: &str) -> [String; 3] {
 }
 
 /// 一遍认领：去向还是 New 的组、还没被占用的行，各按给定的键归堆；
-/// 某个键恰好一组、恰好一行才认领。返回这次认领的 (组下标, 行下标)
+/// 某个键恰好一组、恰好一行（且 `eligible` 认可这个键）才认领。返回这次认领的 (组下标, 行下标)
 fn claim<K, FG, FR>(
     groups: &[(&str, &normalize::ProductDraft)],
     rows: &[catalog::ProductRow],
@@ -445,6 +445,7 @@ fn claim<K, FG, FR>(
     row_used: &mut [bool],
     group_key: FG,
     row_key: FR,
+    eligible: impl Fn(&K) -> bool,
 ) -> Vec<(usize, usize)>
 where
     K: Eq + std::hash::Hash,
@@ -466,6 +467,9 @@ where
     let mut claimed = Vec::new();
     for (key, gis) in group_buckets {
         let [gi] = gis[..] else { continue };
+        if !eligible(&key) {
+            continue;
+        }
         let Some([ri]) = row_buckets.get(&key).map(Vec::as_slice) else {
             continue;
         };
@@ -477,7 +481,9 @@ where
 }
 
 /// 三遍认：编号 → 五项 → 三项。后两遍都只在本轮还没对上的组和行之间进行，
-/// 且要求"恰好一组对恰好一行"；一行最多被对上或认领一次
+/// 且要求"恰好一组对恰好一行"；一行最多被对上或认领一次。
+/// 三项那一遍还要求这个三元组本轮总共只来了一组：同名多款不走三项认领，
+/// 否则同名组里新增的一款会接到库中同名的另一条旧记录上
 fn match_round<'a>(
     groups: &[(&'a str, &'a normalize::ProductDraft)],
     rows: &'a [catalog::ProductRow],
@@ -503,6 +509,7 @@ fn match_round<'a>(
         &mut row_used,
         |p| five_key(&p.vendor_key, &p.series_key, &p.name, &p.region, &p.buy_url),
         |r| five_key(&r.vendor_key, &r.series_key, &r.name, &r.region, &r.buy_url),
+        |_| true,
     ) {
         tracing::info!(
             "按五项认领：{}/{} 旧编号 {} → 新编号 {}",
@@ -513,7 +520,13 @@ fn match_round<'a>(
         );
     }
 
-    // 3. 按三项认领
+    // 3. 按三项认领：本轮每个三元组来了几组（数全部组，不只是还没对上的）
+    let mut triple_all: HashMap<[String; 3], usize> = HashMap::new();
+    for (_, product) in groups {
+        *triple_all
+            .entry(triple_key(&product.vendor_key, &product.series_key, &product.name))
+            .or_default() += 1;
+    }
     for (gi, ri) in claim(
         groups,
         rows,
@@ -521,6 +534,7 @@ fn match_round<'a>(
         &mut row_used,
         |p| triple_key(&p.vendor_key, &p.series_key, &p.name),
         |r| triple_key(&r.vendor_key, &r.series_key, &r.name),
+        |key| triple_all.get(key) == Some(&1),
     ) {
         tracing::info!(
             "按三项认领：{}/{} 旧编号 {} → 新编号 {}",
@@ -789,6 +803,15 @@ mod tests {
             .unwrap_or_else(|| panic!("库里没有编号 {source_id} 的商品"))
     }
 
+    /// 等到下一毫秒再采下一轮：采集时刻是毫秒精度，"这一轮没见到"靠它判断，
+    /// 相邻两轮落在同一毫秒时会分不出哪些是这一轮见过的
+    fn next_ms() {
+        let now = chrono::Utc::now().timestamp_millis();
+        while chrono::Utc::now().timestamp_millis() == now {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    }
+
     /// 库里指定商品名的行数
     fn rows_named(db: &Database, name: &str) -> i64 {
         db.with_conn(|c| {
@@ -937,6 +960,67 @@ mod tests {
         assert_eq!(after.region, "美国");
     }
 
+    /// 三项认领的"本轮只来一组"数的是本轮全部组：同名组里别的款已按编号对上，
+    /// 剩下这款是新品，也不能去接库里同名的另一条旧记录
+    #[test]
+    fn triple_adoption_counts_every_group_this_round() {
+        let rows = vec![
+            prow(1, "a", "VM-1", "东京", "u2"),
+            prow(2, "old", "VM-1", "纽约", "u1"),
+        ];
+        let drafts = [
+            rep("a", "VM-1", "东京", "u2"),
+            rep("c", "VM-1", "新加坡", "u4"),
+        ];
+        let groups: Vec<(&str, &normalize::ProductDraft)> =
+            drafts.iter().map(|d| (d.source_id.as_str(), d)).collect();
+
+        assert_eq!(
+            match_round(&groups, &rows),
+            vec![Disposition::ById(0), Disposition::New]
+        );
+    }
+
+    /// 同名多款后来新增一个地区款：它是新品，不能接管库里那条同名的下线旧记录
+    #[tokio::test]
+    async fn new_variant_does_not_take_over_same_name_old_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![
+            // 旧结构时代的单款记录
+            Some((payload(&[("old", "VM-1", "纽约", "https://a.example/buy", true)]), None, None)),
+            // 升级后同名多款到齐：都是新品，旧记录下线
+            Some((payload(&[
+                ("a", "VM-1", "东京", "https://b.example/buy", true),
+                ("b", "VM-1", "大阪", "https://c.example/buy", true),
+            ]), None, None)),
+            // 之后多了一个地区款
+            Some((payload(&[
+                ("a", "VM-1", "东京", "https://b.example/buy", true),
+                ("c", "VM-1", "新加坡", "https://d.example/buy", true),
+            ]), None, None)),
+        ]);
+        let ctx = test_ctx(dir.path(), provider);
+        run_collect_cycle(&ctx, false).await;
+        let old = row(&ctx.db, "old");
+        next_ms();
+        run_collect_cycle(&ctx, false).await;
+
+        next_ms();
+        let (r3, _) = run_collect_cycle(&ctx, false).await;
+        assert_eq!((r3.added, r3.removed), (Some(1), Some(1)));
+        let fresh = row(&ctx.db, "c");
+        assert_ne!(fresh.id, old.id);
+        assert_eq!(fresh.region, "新加坡");
+        assert_eq!(ctx.db.product_rows().unwrap().iter().filter(|r| r.id == old.id).count(), 1);
+        let old_active: i64 = ctx
+            .db
+            .with_conn(|c| {
+                c.query_row("SELECT active FROM products WHERE id = ?1", [old.id], |r| r.get(0))
+            })
+            .unwrap();
+        assert_eq!(old_active, 0);
+    }
+
     /// 打平后的次级比较覆盖全部会落库的字段：只差任何一个字段的两款，排序键都不相等
     #[test]
     fn sort_key_distinguishes_every_stored_field() {
@@ -982,6 +1066,7 @@ mod tests {
         run_collect_cycle(&ctx, false).await;
         let old = row(&ctx.db, "old");
 
+        next_ms();
         let (r2, _) = run_collect_cycle(&ctx, false).await;
         assert_eq!((r2.added, r2.removed, r2.events), (Some(1), Some(0), Some(1)));
         assert_eq!(row(&ctx.db, "a").id, old.id);
@@ -1000,6 +1085,7 @@ mod tests {
         run_collect_cycle(&ctx, false).await;
         let old = row(&ctx.db, "old");
 
+        next_ms();
         let (r2, _) = run_collect_cycle(&ctx, false).await;
         assert_eq!((r2.added, r2.removed), (Some(2), Some(1)));
         assert_ne!(row(&ctx.db, "a").id, old.id);
@@ -1022,6 +1108,7 @@ mod tests {
         run_collect_cycle(&ctx, false).await;
         let old = row(&ctx.db, "old");
 
+        next_ms();
         let (r2, _) = run_collect_cycle(&ctx, false).await;
         assert_eq!((r2.added, r2.removed), (Some(1), Some(0)));
         assert_eq!(row(&ctx.db, "new1").id, old.id);
@@ -1113,6 +1200,7 @@ mod tests {
             .unwrap();
         assert_eq!(ctx.db.active_product_count().unwrap(), 10);
 
+        next_ms();
         // 第 2 轮只剩 6 款：不到全表的一半，但在用数的一半以上 → 接受
         let (r2, _) = run_collect_cycle(&ctx, false).await;
         assert!(r2.ok, "{:?}", r2.error);
@@ -1183,6 +1271,7 @@ mod tests {
         run_collect_cycle(&ctx, false).await;
         ctx.db.meta_set("identity_settled", "0").unwrap();
 
+        next_ms();
         let (r2, _) = run_collect_cycle(&ctx, false).await;
         assert!(r2.ok, "{:?}", r2.error);
         assert_eq!(r2.removed, Some(8));
@@ -1255,6 +1344,7 @@ mod tests {
             .meta_set("watch_at_upgrade", &format!("[{}, {}]", a.id, b.id))
             .unwrap();
 
+        next_ms();
         let (r2, _) = run_collect_cycle(&ctx, false).await;
         assert!(r2.ok, "{:?}", r2.error);
         let notice: WatchNotice =

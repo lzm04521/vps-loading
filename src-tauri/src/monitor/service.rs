@@ -148,8 +148,10 @@ impl MonitorService {
                 },
             )
         };
-        self.emit(state, &message);
+        // 先发"关注没找回"的系统通知，再告诉前端采集完成：
+        // 前端一收到完成就会把名单取走，顺序反了这边可能读不到
         self.notify_watch_notice();
+        self.emit(state, &message);
 
         // 告警派发独立任务：不阻塞本次返回与下一次采集
         if !pending.is_empty() {

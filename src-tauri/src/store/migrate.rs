@@ -504,6 +504,26 @@ mod tests {
         assert_eq!(names, ["现库商品"]);
     }
 
+    /// 覆盖库文件这一步就失败（源文件读不了）：同样把当前库恢复好，同一个 Database 对象继续可用
+    #[test]
+    fn replace_with_restores_backup_when_copy_fails() {
+        let cur_dir = tempfile::tempdir().unwrap();
+        let (_path, db) = current_db(cur_dir.path());
+        // 源的"主库文件"其实是个目录：复制必然失败
+        let src_dir = tempfile::tempdir().unwrap();
+        let src = src_dir.path().join("monitor.db");
+        std::fs::create_dir(&src).unwrap();
+
+        let err = match db.replace_with(&src) {
+            Err(e) => e,
+            Ok(()) => panic!("源文件读不了时导入应失败"),
+        };
+        assert!(err.contains("已恢复原来的数据库"), "{err}");
+        let rows = db.product_rows().unwrap();
+        assert_eq!(rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["现库商品"]);
+        assert_eq!(db.active_product_count().unwrap(), 1);
+    }
+
     /// 导入的旧库升级失败：当前库被恢复成导入前的样子
     #[test]
     fn replace_with_restores_backup_when_upgrade_fails() {
