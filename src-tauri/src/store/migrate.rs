@@ -27,9 +27,21 @@ pub fn upgrade(db: &Database, backup: Backup) -> Result<bool, String> {
     if backup == Backup::IfMigrating {
         db.backup_to_bak()?;
     }
-    db.with_tx(rebuild).map_err(|e| format!("重建商品表失败: {e}"))?;
+    db.with_tx(rebuild)
+        .map_err(|e| format!("重建商品表失败: {}", brief(&e)))?;
     tracing::info!("数据库已升级：商品改按上游编号区分");
     Ok(true)
+}
+
+/// 数据库报错里说明原因的那一句。批处理出错时 SQLite 会把后面的 SQL 原文也拼进消息，
+/// 而这句话要放进对话框给人看，所以只留 " in <SQL> at offset" 之前的部分，并限长
+fn brief(e: &rusqlite::Error) -> String {
+    let text = e.to_string();
+    let head = match text.rfind(" at offset ").and_then(|end| text[..end].rfind(" in ")) {
+        Some(start) => &text[..start],
+        None => text.as_str(),
+    };
+    head.chars().take(300).collect()
 }
 
 /// products 表存在、且没有 source_id 列才算需要升级（新库建出来就是新结构）
@@ -469,6 +481,24 @@ mod tests {
 
         assert!(!backup_path_for(&path).exists());
         drop(db);
+    }
+
+    /// 升级失败的报错只留数据库说的那句原因，不带后面的整段 SQL——这句话要放进对话框给人看
+    #[test]
+    fn upgrade_failure_message_is_brief() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _, _) = legacy_db(dir.path());
+        let raw = Connection::open(&path).unwrap();
+        raw.execute_batch("CREATE TABLE products_new (x);").unwrap();
+        drop(raw);
+
+        let err = match Database::open(&path) {
+            Err(e) => e,
+            Ok(_) => panic!("这份库的升级应当失败"),
+        };
+        assert!(err.contains("table products_new already exists"), "{err}");
+        assert!(!err.contains("CREATE TABLE"), "{err}");
+        assert!(err.chars().count() < 300, "{err}");
     }
 
     /// 导入旧库：覆盖之前先把当前的库备份下来，导入的旧库同样走升级

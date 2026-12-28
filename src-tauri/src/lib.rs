@@ -49,17 +49,8 @@ pub fn run() {
                 ConfigStore::load_from(config_dir.join("config.json"))
                     .map_err(|e| format!("加载配置失败: {e}"))?,
             );
-            // 打不开或升级失败：弹窗说明后退出，不带着旧结构继续跑（托盘、采集都不初始化）
-            let db_path = config_dir.join("monitor.db");
-            let db = match Database::open(&db_path) {
-                Ok(db) => db,
-                Err(e) => {
-                    show_startup_error(&handle, startup_error_text(&db_path, &e));
-                    return Ok(());
-                }
-            };
-            let db = Arc::new(db);
 
+            // 日志先于数据库初始化：打开库或升级失败时才有日志可查
             let log_dir = handle.path().app_log_dir().expect("无法确定日志目录");
             let log_level = config.read().settings.log_level.clone();
             let log_reload = match logging::init_logging(&log_dir, &log_level) {
@@ -72,6 +63,18 @@ pub fn run() {
             };
             // panic=abort 下闪退无痕：hook 同步直写 panic.log，成败均安装
             logging::install_panic_hook(&log_dir);
+
+            // 打不开或升级失败：记日志、弹窗说明后退出，不带着旧结构继续跑（托盘、采集都不初始化）
+            let db_path = config_dir.join("monitor.db");
+            let db = match Database::open(&db_path) {
+                Ok(db) => db,
+                Err(e) => {
+                    tracing::error!("数据库打不开或升级失败，应用退出：{e}");
+                    show_startup_error(&handle, startup_error_text(&db_path, &e));
+                    return Ok(());
+                }
+            };
+            let db = Arc::new(db);
 
             // 开机自启按设置显式对齐一次：首次安装（默认 autoStart=true）也要注册成功
             {
